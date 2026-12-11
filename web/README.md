@@ -12,8 +12,8 @@
 
 | 파일 | 내용 |
 |---|---|
-| `stella_web.py` | 웹 API (규약 C). `GET /api/status`, `/api/` 토큰 인증 |
-| `robot_link.py` | 로봇 rosbridge 접속 (규약 A). `/scan`·`/odom`·`/safety_state` 최신 값 보관, 1초마다 재접속. 중계기(pi-hub 4.7)도 쓸 예정 |
+| `stella_web.py` | 웹 API (규약 C). `GET /api/status`, `POST /api/estop`, `/api/` 토큰 인증 |
+| `robot_link.py` | 로봇 rosbridge 접속 (규약 A). `/scan`·`/odom`·`/safety_state` 최신 값 보관, 1초마다 재접속, 서비스 호출(`/estop`). 중계기(pi-hub 4.7)도 쓸 예정 |
 | `test_stella_web.py` | 가짜 로봇을 띄워 `GET /api/status` 확인 |
 
 웹 라이브러리는 aiohttp를 씁니다 `[제안]` (`requirements.txt`).
@@ -40,7 +40,18 @@ curl -H "Authorization: Bearer <토큰>" http://127.0.0.1:8080/api/status
 | `--port` | `8080` | `[제안]` |
 | `--robot-url` | `ws://127.0.0.1:9090` | `[미정]` 로봇 rosbridge 주소 (규약 A) |
 | `--stale` | `1.0` | `[제안]` 로봇 값이 이 시간(초) 동안 안 오면 `lost` |
+| `--estop-timeout` | `1.0` | `[제안]` 로봇이 비상정지에 이 시간(초) 안에 답하지 않으면 `503` |
 | `--no-auth` | 꺼짐 | `[제안]` 토큰 인증 끄기 (시험용) |
+
+비상정지 (web 2.5)
+
+```
+curl -X POST -H "Authorization: Bearer <토큰>" -H "Content-Type: application/json" -d '{"engage":true}' http://127.0.0.1:8080/api/estop
+```
+
+- 판단을 거치지 않고 로봇 `/estop`(`std_srvs/SetBool`)을 바로 호출하고, 로봇이 확인하면 `{"engaged":true}`(해제는 `false`)를 돌려줍니다.
+- 로봇이 연결되어 있지 않거나 `--estop-timeout` 안에 답하지 않으면 `503 {"error":"estop_not_confirmed"}`. 로봇이 `success:false`로 답해도 `503` `[제안]`.
+- 요청 형식이 틀리면 `400 {"error":"bad_request"}` `[제안]`.
 
 시험: `python -m unittest discover -s web/api -v`
 
@@ -48,7 +59,7 @@ Windows에서 `pip install -r requirements.txt`가 cp949 오류를 내면 `$env:
 
 ### 아직 없는 것
 
-- `POST /api/auto`(2.3), `POST /api/estop`(2.5)
+- `POST /api/auto`(2.3). 비상정지 시 자동 모드 끄기도 2.3에서 붙임 `[미정]`
 - `auto`(판단 상태)와 `links.pi1_pi2`: 판단 연결(pi-hub 4.7) 이후. 지금은 `enabled:false`, `none`
 - `sensors.camera`: 영상(pi-hub 4.8·4.9) 이후. 지금은 `none`
 - `links.pc_pi1`: 요청이 들어오면 `ok`로 보냄. 브라우저 끊김 판정은 2.3

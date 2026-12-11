@@ -26,6 +26,10 @@ TOPICS = {
 }
 
 
+class RobotUnavailable(Exception):
+    """로봇이 응답하지 않음 (연결 없음, 시간 초과, 서비스 실패)."""
+
+
 @dataclass
 class Latest:
     msg: Optional[dict] = None
@@ -42,6 +46,9 @@ class RobotLink:
     ever_connected: bool = False
     _task: Optional[asyncio.Task] = None
     _session: Optional[aiohttp.ClientSession] = None
+    _ws: Optional[aiohttp.ClientWebSocketResponse] = None
+    _pending: dict = field(default_factory=dict)  # call_service id → Future
+    _next_id: int = 0
 
     # ---- 실행 ----
     async def start(self) -> None:
@@ -63,6 +70,7 @@ class RobotLink:
         while True:
             try:
                 async with self._session.ws_connect(self.url, heartbeat=None) as ws:
+                    self._ws = ws
                     self.connected = self.ever_connected = True
                     log.info("로봇 연결: %s", self.url)
                     for topic, typ in TOPICS.items():
@@ -76,10 +84,19 @@ class RobotLink:
                 raise
             except (aiohttp.ClientError, OSError) as e:
                 log.debug("로봇 접속 실패: %s", e)
+            finally:
+                self._ws = None
+                self._fail_pending("로봇 연결 끊김")
             if self.connected:
                 log.warning("로봇 연결 끊김, %.1f초 뒤 재접속", self.retry_s)
             self.connected = False
             await asyncio.sleep(self.retry_s)
+
+    def _fail_pending(self, reason: str) -> None:
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(RobotUnavailable(reason))
+        self._pending.clear()
 
     def _on_text(self, data: str) -> None:
         try:
@@ -88,8 +105,39 @@ class RobotLink:
             return
         if m.get("op") == "publish" and m.get("topic") in self.latest:
             self.latest[m["topic"]] = Latest(m.get("msg"), time.monotonic())
+        elif m.get("op") == "service_response":
+            fut = self._pending.pop(m.get("id"), None)
+            if fut and not fut.done():
+                fut.set_result(m)
         elif m.get("op") == "status" and m.get("level") == "error":
             log.warning("rosbridge 오류: %s", m.get("msg"))
+
+    # ---- 서비스 호출 ----
+    async def call_service(self, service: str, args: dict, timeout_s: float) -> dict:
+        """rosbridge `call_service`를 보내고 같은 id의 `service_response`를 기다린다.
+
+        `values`를 돌려준다. 연결 없음·시간 초과·`result:false`는 RobotUnavailable.
+        """
+        ws = self._ws
+        if ws is None or ws.closed:
+            raise RobotUnavailable("로봇 연결 없음")
+        self._next_id += 1
+        op_id = f"srv-{self._next_id}"
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[op_id] = fut
+        try:
+            await ws.send_str(json.dumps({"op": "call_service", "id": op_id,
+                                          "service": service, "args": args}))
+            resp = await asyncio.wait_for(fut, timeout_s)
+        except asyncio.TimeoutError:
+            raise RobotUnavailable(f"{service} 응답 없음 ({timeout_s}초)") from None
+        except (aiohttp.ClientError, ConnectionError) as e:
+            raise RobotUnavailable(f"{service} 전송 실패: {e}") from None
+        finally:
+            self._pending.pop(op_id, None)
+        if not resp.get("result"):
+            raise RobotUnavailable(f"{service} 실패: {resp.get('values')}")
+        return resp.get("values") or {}
 
     # ---- 상태 읽기 ----
     def fresh(self, topic: str) -> bool:

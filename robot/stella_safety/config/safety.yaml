@@ -1,0 +1,10 @@
+# stella_safety 파라미터. 값은 docs/interfaces.md 규약 A 기준이며 시험으로 바꿀 수 있다.
+stella_safety:
+  ros__parameters:
+    timeout_s: 0.5            # /cmd_vel_auto 가 이 시간 끊기면 0 속도 (원본 값)
+    max_linear: 0.2           # m/s, 앞·뒤 상한
+    max_angular: 1.5          # rad/s (원본 값)
+    proximity_enabled: true   # 전방 근접 정지
+    front_stop_m: 0.25        # 전방이 이 거리 안이면 전진을 막음 (시험으로 확정)
+    front_half_angle_deg: 30.0  # 정면 좌우 이 각도까지를 전방으로 봄
+    scan_timeout_s: 2.0       # /scan 이 이 시간 안 오면 전진을 막음 (라이다 끊김 대비)

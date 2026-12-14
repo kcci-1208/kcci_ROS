@@ -43,6 +43,7 @@ class SafetyNode(Node):
         self._core = SafetyCore(self._read_params())
         self._last_out = None
         self._last_blocked_log = 0.0
+        self._scan_was_stale = None   # 직전 제어 주기에 /scan 이 끊겨 있었는지 (처음엔 모름)
 
         self._pub_cmd = self.create_publisher(Twist, '/cmd_vel', 10)
         self._pub_state = self.create_publisher(String, '/safety_state', 10)
@@ -89,7 +90,12 @@ class SafetyNode(Node):
         front = front_min_distance(
             msg.ranges, msg.angle_min, msg.angle_increment,
             self._core.params.front_half_angle_deg, msg.range_min, msg.range_max)
-        self._core.on_scan(front, self._now())
+        now = self._now()
+        age = self._core.scan_age(now)
+        if age is not None and age > self._core.params.scan_timeout_s:
+            # 끊겼던 /scan 이 돌아왔다. 끊긴 시간을 남겨 라이다 끊김을 나중에 셀 수 있게 한다.
+            self.get_logger().info('/scan 복구: %.1f초 끊겼다가 다시 들어옴 (전진 차단 해제)' % age)
+        self._core.on_scan(front, now)
 
     def _on_estop(self, request: SetBool.Request, response: SetBool.Response):
         self._core.set_estop(request.data)
@@ -104,7 +110,18 @@ class SafetyNode(Node):
     # ---- 출력 ----------------------------------------------------------
 
     def _control(self):
-        out = self._core.step(self._now())
+        now = self._now()
+        stale = self._core.scan_stale(now)
+        if stale and self._scan_was_stale is not True:
+            age = self._core.scan_age(now)
+            if age is None:
+                self.get_logger().warn('/scan 을 아직 받지 못함: 전진을 막음 (라이다 확인)')
+            else:
+                self.get_logger().warn(
+                    '/scan 이 %.1f초 넘게 들어오지 않음: 전진을 막음 (라이다 끊김, '
+                    'docs/robot-troubleshooting.md 참고)' % age)
+        self._scan_was_stale = stale
+        out = self._core.step(now)
         self._last_out = out
         cmd = Twist()
         cmd.linear.x = out.v

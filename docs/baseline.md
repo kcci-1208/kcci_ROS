@@ -175,3 +175,25 @@ v2.0 `stella_md`는 구조가 다르다. 노드가 시작할 때 **모터 컨트
 미측정: 노트북 쪽 지연의 원인 확인, DHCP 예약(재부팅 뒤 IP 유지), 복도 위치에서의 신호, bringup·rosbridge가 켜진 상태의 ping.
 
 **결론(2.4 GHz 전용):** `docs/plan.md` 위험 표의 "5 GHz" 대응은 **로봇에서는 쓸 수 없다.** 대안은 2.4 GHz 채널 혼잡 확인 또는 5 GHz를 지원하는 USB 어댑터 교체(후자는 장비 구입이 필요해 팀 결정 사항).
+
+## 5. 20.04(Foxy) 재측정 (12/14)
+
+로봇을 제조사 ROS2 이미지(Ubuntu MATE 20.04.4, Foxy, 커널 4.9.277-83)로 다시 설치한 뒤의 값이다. 위 §0~§4는 22.04(Humble) 기준이다. 모터는 제조사 저장소의 원래 `stella_md`(`colcon_ws`)를 썼다. **v2.0 노드와 v2.0 AHRS 수정은 이 OS에 다시 적용하지 않았다.**
+
+| 항목 | 값 | 비고 |
+|---|---|---|
+| OS, `ROS_DISTRO` | Ubuntu 20.04.4 LTS, `foxy` | `lsb_release -d`, `printenv ROS_DISTRO` |
+| 장치 이름 | `/dev/AHRS`→`ttyS1`, `/dev/MW`→`ttyS3`, `/dev/BT`→`ttyS4`는 이미지에 있었음. `/dev/YDLIDAR`는 라이다 USB를 연결하자 `ttyUSB0`로 잡힘 | 라이다를 뽑은 채 시작하면 라이다 노드가 `cannot bind to the specified serial port[/dev/YDLIDAR]`로 종료함 |
+| bringup | `ros2 launch stella_bringup robot.launch.py`가 시작되고 라이다·모터·AHRS·`robot_state_publisher` 노드가 모두 뜸 | 22.04에서 필요했던 launch 파일 이름 수정(`executable` 등)은 쓰지 않았다(제조사 원본 그대로). 모터 구동은 아직 시험하지 않음 |
+| `/scan` | 7.68 Hz, 간격 0.119~0.139 s | 22.04와 같음 |
+| `/odom` | 199.8 Hz, 간격 0.002~0.022 s | 22.04(약 192~200 Hz)와 같음. rosbridge에서는 `throttle_rate` 필요 |
+| `/imu` | 10.0 Hz, 간격 0.097~0.103 s | 22.04와 같음 |
+| CPU (bringup 전체, 한 번 측정) | user 87.7%, system 12.3%, **idle 0%**. `stella_md_node` 약 217%, `stella_ahrs_node` 약 150%, `ydlidar_node` 약 6% | **22.04의 idle 14~40%보다 여유가 없어 보이나 한 번의 측정이라 단정하지 않는다**(3회 평균은 하지 않았다). 같은 시간에 라이다 끊김이 있었으나 라이다만 켜도 끊겨 원인으로 보지 않는다(`docs/robot-troubleshooting.md`) |
+| 메모리 | 총 3711 MiB, 사용 415.8 MiB, available 3131 MiB, 스왑 0 | |
+| CPU 온도 | `thermal_zone0/temp` = 50200 | 단위 미확인(섭씨 50.2도로 추정) |
+| Wi-Fi | 신호 -27 dBm, 절전 `off`(현재 상태) | 재부팅 뒤 `off` 유지 여부는 아직 확인하지 않음 |
+| 로봇→공유기 ping 100회 (간격 0.2초) | 손실 0%, rtt min/avg/max/mdev = 1.155/4.838/26.547/4.302 ms | bringup 전체가 켜진 상태에서 측정 |
+| 시간 동기화 | `System clock synchronized: yes`, NTP service active, 시간대 Asia/Seoul(KST) | 오프셋·지연은 측정하지 않음(`chrony` 여부 미확인) |
+| 라이다 `Failed to get scan` | 20.04에서도 재현. 라이다만 5분에 28줄, bringup 전체 10분(아무 명령 없음)에 45줄(15회, 모두 약 6초 뒤 복구) | `docs/robot-troubleshooting.md` "20.04(Foxy) 재설치 후 재시험" |
+
+미측정: `stella_md` 설정값(`ros2 param dump`가 현재 폴더에 파일로만 저장돼 `wheel_radius`·`axle_length`를 아직 읽지 못함), `cmd_vel` 중단 시 동작(§2)과 모터 구동·방향, `stella_safety`의 Foxy 빌드, rosbridge를 켠 상태의 CPU, CPU 3회 반복 측정, 라이다 15분 연속 시험.

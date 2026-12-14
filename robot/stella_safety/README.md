@@ -1,7 +1,9 @@
 # stella_safety
 
-STELLA N2 로봇의 안전 노드(ROS2 Humble, ament_python). **`/cmd_vel`을 발행하는 유일한 노드**다.
+STELLA N2 로봇의 안전 노드(ROS2 Humble·Foxy, ament_python). **`/cmd_vel`을 발행하는 유일한 노드**다.
 토픽·형식은 [docs/interfaces.md](../../docs/interfaces.md) 규약 A가 기준이다.
+
+> 로봇 OS를 20.04(Foxy)로 되돌리기로 했다(12/14). 이 패키지는 Humble·Foxy 양쪽에 있는 API와 Python 3.8 문법만 쓰도록 썼지만 **Foxy에서는 아직 빌드·시험하지 않았다**(미검증). 아래 빌드 절차의 작업 공간 이름(`colcon_ws_v2`)은 22.04에서 쓰던 것이라 재설치 뒤 환경에 맞게 바꾼다.
 
 | 입력 | 동작 |
 |---|---|

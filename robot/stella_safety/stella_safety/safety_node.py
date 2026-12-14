@@ -1,4 +1,4 @@
-"""stella_safety ROS2 노드 (Humble).
+"""stella_safety ROS2 노드 (Humble·Foxy, Python 3.8 이상).
 
 `/cmd_vel` 을 발행하는 유일한 노드다. 판단 로직은 core.py 에 있고 이 파일은 메시지를
 넘기고 결과를 발행할 뿐이다. 토픽·서비스 이름과 형식은 docs/interfaces.md 규약 A를 따른다.

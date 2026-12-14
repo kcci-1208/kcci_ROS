@@ -39,7 +39,7 @@
 ## 장비내역
 | 구분 | 내용 |
 |---|---|
-| 이동로봇 | STELLA N2 (ODROID-C4, Ubuntu 22.04, 2026-12-11 확정, ROS2 배포판은 설치 후 확인) |
+| 이동로봇 | STELLA N2 (ODROID-C4, Ubuntu MATE 20.04 + ROS2 Foxy, 제조사 지원 버전, 2026-12-14 결정) |
 | 라즈베리파이 | Raspberry Pi 5 2대 (파이1: Ubuntu 24.04 LTS, 파이2: Raspberry Pi OS) |
 | 카메라 | 라즈베리파이용 카메라 모듈 (모델 미정) |
 | 네트워크 | 공유기 (사설 네트워크) |

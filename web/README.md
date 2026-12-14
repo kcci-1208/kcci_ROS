@@ -75,6 +75,12 @@ curl -X POST -H "Authorization: Bearer <토큰>" -H "Content-Type: application/j
 - 판단: 서버는 기다리고 판단이 1초마다 다시 접속합니다. `cmd`가 0.5초 없거나 연결이 끊기면 `pi1_pi2`가 `lost`입니다.
 - 라이다만 끊기면 `pi1_robot`과 `sensors.scan`만 `lost`이고 `odom`과 `safety`는 계속 표시됩니다.
 
+자동 주행 값 (web 2.4)
+
+- `auto.enabled`는 서버 중계기의 자동 모드이고, `state`·`reason`·`front_m`·`person`은 판단이 보낸 `state`의 값입니다.
+- 판단이 끊기거나 `state`가 0.5초 동안 없으면 `[제안]` 네 값을 `null`로 보냅니다. 예전 값을 지금 값으로 오해하지 않게 하기 위해서입니다. 끊김은 `links.pi1_pi2`로 확인합니다.
+- 규약 B에 없는 값(모르는 `state`, 숫자가 아닌 거리 등)은 그 값만 `null`로 바꿉니다 `[제안]`.
+
 중계기 (pi-hub 4.7)
 
 - 판단에 0.1초마다 `sensor`를 보냅니다. 로봇이 끊겼거나 `/scan`이 0.5초 동안 없으면 `robot_ok:false`입니다. `/scan`은 약 7.6 Hz라 같은 스캔이 다시 나갈 수 있습니다.
@@ -92,7 +98,6 @@ Windows에서 `pip install -r requirements.txt`가 cp949 오류를 내면 `$env:
 ### 아직 없는 것
 
 - `POST /api/auto`(2.3). 비상정지 시 자동 모드 끄기도 2.3에서 붙임 `[미정]`
-- `auto`(판단 상태): web 2.4에서 채움. 지금은 `enabled:false`
 - 영상 `frame`과 `frame_req` 처리: pi-hub 4.9
 - `sensors.camera`: 영상(pi-hub 4.8·4.9) 이후. 지금은 `none`
 - `links.pc_pi1`: 요청이 들어오면 `ok`로 보냄. 브라우저 끊김 판정은 2.3

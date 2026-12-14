@@ -47,7 +47,11 @@ flowchart LR
 
 `/safety_state` 형식 [초안]: `{"mode":"ok","v":0.10,"w":0.0,"last_cmd_age":0.08}`, `mode`는 `ok` / `timeout` / `estop` / `boot`.
 
-`stella_safety` 파라미터 [초안]: `timeout_s=0.5`(원본), 우선순위 `estop > auto`, `max_linear` `[결정 필요: 0.2 m/s 제안]`, `max_angular=1.5` rad/s(원본). 전방 근접 정지 포함 여부 `[결정 필요: 넣음 제안]`.
+`stella_safety` 파라미터 [초안]: `timeout_s=0.5`(원본), 우선순위 `estop > auto`, `max_linear=0.2` m/s, `max_angular=1.5` rad/s(원본). 전방 근접 정지를 넣는다. 위 값과 아래 세부는 12/14 로봇 담당이 제안대로 정해 구현했고 **서버 담당 승인 대기**다(`robot/stella_safety/config/safety.yaml`).
+- 전방 근접 정지: 정면 ±30° 안 가장 가까운 거리가 `front_stop_m=0.25` m 미만이면 **전진만 0**으로 막고 후진·회전은 허용한다. 값은 거치대·지면 시험으로 확정한다.
+- `/scan`이 `scan_timeout_s=2.0`초 안 오면(라이다 끊김, 부팅 직후 포함) 앞을 모르는 것으로 보고 같은 방식으로 전진만 막는다. 명령(`/cmd_vel_auto`)이 살아 있으면 `mode`는 그대로 `ok`이고 `v`만 0이 된다.
+- 비상정지 해제 직후에는 새 명령이 오기 전까지 `timeout`일 수 있다(해제가 곧 재출발이 아니다).
+- 명령을 한 번도 받지 못한 `boot`에서는 `last_cmd_age`가 `null`이다 `[서버 담당 확인]`.
 
 이상 상황, 시간 기준, 성능 목표, 대안의 세부: [contracts-draft.md 규약 A](contracts-draft.md#규약-a-로봇--서버파이1-v01-초안)
 

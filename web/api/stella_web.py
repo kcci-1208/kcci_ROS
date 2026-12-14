@@ -1,8 +1,8 @@
 """stella_web: 서버(파이1) 웹 API (규약 C).
 
 - web 1.3 관제 화면: `/`에서 `web/ui/`의 파일을 보낸다.
-- web 2.1 `GET /api/status`: 로봇 값은 RobotLink(규약 A)에서 읽는다. 판단은 연결 상태(`pi1_pi2`)만
-  보내고, 자동 모드 값(2.4)과 카메라는 아직 비어 있다.
+- web 2.1 `GET /api/status`: 로봇 값은 RobotLink(규약 A)에서 읽는다.
+- web 2.4 자동 모드 값(`auto`)과 판단 연결(`pi1_pi2`)은 중계기(규약 B)에서 읽는다. 카메라는 아직 비어 있다.
 - web 2.2 토큰 인증: `/api/` 요청은 `Authorization: Bearer <토큰>`이 맞아야 하고, 아니면 `401`.
   토큰은 환경 변수 `STELLA_WEB_TOKEN` [제안]에서만 읽는다.
 - web 2.5 `POST /api/estop`: 판단을 거치지 않고 로봇 `/estop`을 바로 호출. 응답 없으면 `503`.
@@ -66,8 +66,8 @@ def build_status(link: RobotLink, relay: Optional[Relay] = None) -> dict:
     # 라이다만 끊겼을 때도 비상정지 같은 안전 상태는 보여야 하므로 pi1_robot이 아니라 해당 토픽으로 판단한다
     safety_ok = link.connected and link.fresh("/safety_state")
     return {
-        # 자동 모드 값은 web 2.4에서 relay.auto·relay.state로 채운다
-        "auto": {"enabled": False, "state": None, "reason": None, "front_m": None, "person": None},
+        "auto": relay.auto_status() if relay else
+                {"enabled": False, "state": None, "reason": None, "front_m": None, "person": None},
         "odom": link.odom(),
         # [제안] 안전 상태가 안 오면 마지막 값 대신 "unknown". 값 목록은 규약 A(safety 1.1)에서 확정
         "safety": (link.safety() or "unknown") if safety_ok else "unknown",

@@ -30,10 +30,18 @@ HELLO_TIMEOUT = 2.0     # [제안] 접속 뒤 hello를 기다리는 시간
 SEND_TIMEOUT = 0.5      # [제안] 판단이 이만큼 받지 못하면 연결을 끊는다
 HEARTBEAT = 1.0         # [제안] 전원이 꺼진 판단이 자리를 차지하지 않게 WebSocket ping으로 확인
 MAX_W = 1.0             # 규약 B-3: w -1.0 ~ 1.0
+STATE_TIMEOUT = 0.5     # [제안] state가 이만큼 없으면 화면에 예전 값을 보내지 않는다 (cmd와 같은 기준)
+# 규약 B `state`의 값 목록
+STATES = ("IDLE", "FORWARD", "STOP", "TURN")
+REASONS = ("none", "obstacle_front", "person", "no_free_space", "turn_timeout",
+           "link_lost", "robot_lost", "disabled")
 
 
 def finite(x) -> bool:
-    return type(x) in (int, float) and math.isfinite(x)
+    try:
+        return type(x) in (int, float) and math.isfinite(x)
+    except OverflowError:       # float로 바꿀 수 없을 만큼 큰 정수
+        return False
 
 
 def scan_to_b(msg: Optional[dict]) -> dict:
@@ -73,11 +81,12 @@ class Relay:
     version: str = "B-0.2"
     max_v: float = 0.15         # [결정 필요] 규약 B-3 v 상한
     auto: bool = False
-    state: Optional[dict] = None        # 판단이 보낸 마지막 `state` (web 2.4에서 사용)
+    state: Optional[dict] = None        # 판단이 보낸 마지막 `state`. 화면에는 auto_status()로 보낸다
     ever_connected: bool = False
     _ws: Optional[web.WebSocketResponse] = None     # hello를 마친 판단 (1개만)
     _cmd: tuple = (0.0, 0.0)
     _cmd_t: float = -math.inf
+    _state_t: float = -math.inf
     _seq: int = 0
     _wake: asyncio.Event = field(default_factory=asyncio.Event)
     _runner: Optional[web.AppRunner] = None
@@ -143,6 +152,20 @@ class Relay:
         if self._ws is not None and self._cmd_fresh():
             return "ok"
         return "lost" if self.ever_connected else "none"
+
+    def auto_status(self) -> dict:
+        """규약 C `auto` 값 (web 2.4). 판단이 끊겼거나 `state`가 오래됐으면 enabled 말고는 None.
+
+        [제안] 규약 B에 없는 값은 그 값만 None으로 바꾼다.
+        """
+        fresh = self.state is not None and time.monotonic() - self._state_t <= STATE_TIMEOUT
+        s = self.state if fresh else {}
+        state, reason, front, person = (s.get(k) for k in ("state", "reason", "front_m", "person"))
+        return {"enabled": self.auto,
+                "state": state if state in STATES else None,
+                "reason": reason if reason in REASONS else None,
+                "front_m": front if finite(front) and front >= 0 else None,
+                "person": person if isinstance(person, bool) else None}
 
     # ---- 서버 → 로봇 ----
     def output(self) -> tuple:
@@ -288,7 +311,7 @@ class Relay:
             if msg["type"] == "cmd":
                 self._on_cmd(msg)
             elif msg["type"] == "state":
-                self.state = msg
+                self.state, self._state_t = msg, time.monotonic()
             # frame_req는 pi-hub 4.9에서 처리한다
 
     def _on_cmd(self, msg: dict) -> None:

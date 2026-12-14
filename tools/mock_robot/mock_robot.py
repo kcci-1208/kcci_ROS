@@ -4,7 +4,7 @@
 서버(파이1) 코드를 로봇 없이 개발·시험하기 위한 도구다. rosbridge v2 프로토콜 중
 규약 A(docs/interfaces.md §2, v0.1 초안)에 필요한 부분만 구현한다.
 
-- 로봇 -> 서버: /scan, /odom, /safety_state (구독하면 기본 10 Hz로 발행)
+- 로봇 -> 서버: /odom, /safety_state (구독하면 기본 10 Hz로 발행), /scan (기본 7.6 Hz, 12/12 실측)
 - 서버 -> 로봇: /cmd_vel_auto 토픽, /estop 서비스 (받은 내용을 기록)
 
 [제안] 시뮬레이션 (기본 켜짐, --no-sim 으로 끔)
@@ -50,6 +50,8 @@ class Config:
     host: str = "127.0.0.1"
     port: int = 9090             # [제안] rosbridge 기본 포트. 실제 포트는 규약 A [결정 필요]
     rate_hz: float = 10.0        # 규약 A 초안: 10 Hz
+    scan_rate_hz: float = 7.6    # 로봇 실측 (docs/baseline.md §1). 라이다가 10 Hz보다 느리다
+    scan_gap: Optional[tuple[float, float]] = None  # (주기, 길이) 초. 실측된 /scan 끊김 흉내
     cmd_timeout_s: float = 0.5   # 원본 stella_safety timeout_s
     max_linear: float = 0.2      # [미정] 0.2 m/s 제안
     max_angular: float = 1.5     # 원본 max_angular
@@ -118,7 +120,7 @@ class FakeRobot:
         self._last_cmd: Optional[float] = None  # time.monotonic()
         self.estop = False
         self.mode = "boot" if cfg.simulate else "ok"
-        self._last_step = time.monotonic()
+        self._last_step = self._started = time.monotonic()
         self._scan_replay = _load_jsonl(cfg.scan_file)
         self._odom_replay = _load_jsonl(cfg.odom_file)
         self._scan_i = self._odom_i = 0
@@ -198,6 +200,13 @@ class FakeRobot:
             return None  # [미정] 반사 없음. 실제 rosbridge 의 inf 표현은 실측 필요
         return round(max(d, self.cfg.range_min), 3)
 
+    def scan_paused(self) -> bool:
+        """라이다 끊김 중인가. 주기의 마지막 구간에서 끊긴다(시작 직후에는 정상)."""
+        if not self.cfg.scan_gap:
+            return False
+        every, length = self.cfg.scan_gap
+        return (time.monotonic() - self._started) % every >= every - length
+
     def scan_msg(self) -> dict:
         if self._scan_replay:
             msg = json.loads(json.dumps(self._scan_replay[self._scan_i]))
@@ -213,7 +222,7 @@ class FakeRobot:
             "angle_max": angle_min + inc * (n - 1),
             "angle_increment": inc,
             "time_increment": 0.0,
-            "scan_time": 1.0 / self.cfg.rate_hz,
+            "scan_time": 1.0 / self.cfg.scan_rate_hz,
             "range_min": self.cfg.range_min,
             "range_max": self.cfg.range_max,
             "ranges": [self._ray(angle_min + i * inc) for i in range(n)],
@@ -323,7 +332,8 @@ class Session:
         if m.get("compression", "none") != "none":
             self._warn(f"compression={m['compression']} 은 지원하지 않아 무시함")
         throttle_ms = float(m.get("throttle_rate", 0) or 0)
-        period = max(1.0 / self.cfg.rate_hz, throttle_ms / 1000.0)
+        rate = self.cfg.scan_rate_hz if topic == SCAN_TOPIC else self.cfg.rate_hz
+        period = max(1.0 / rate, throttle_ms / 1000.0)
         self.subs[topic] = {"period": period, "next": time.monotonic()}
         self.rec.record("subscribe", topic=topic, throttle_rate=throttle_ms, peer=self.peer)
 
@@ -381,6 +391,8 @@ class Session:
                 for topic, sub in list(self.subs.items()):
                     if now >= sub["next"]:
                         sub["next"] = max(sub["next"] + sub["period"], now)
+                        if topic == SCAN_TOPIC and self.robot.scan_paused():
+                            continue
                         await self._send({"op": "publish", "topic": topic,
                                           "msg": self.robot.build(topic)})
                 await asyncio.sleep(tick / 2)
@@ -400,12 +412,23 @@ async def start(cfg: Config, rec: Recorder):
     return server, robot, stepper
 
 
+def scan_gap(text: str) -> tuple[float, float]:
+    """'주기:길이' (초). 예: 60:7"""
+    every, length = (float(x) for x in text.split(":"))
+    if not 0 < length < every:
+        raise ValueError
+    return every, length
+
+
 def parse_args(argv: Optional[list[str]] = None) -> tuple[Config, Optional[Path], bool]:
     d = Config()
     p = argparse.ArgumentParser(description="가짜 로봇: rosbridge v2 흉내 (web 1.2)")
     p.add_argument("--host", default=d.host, help="기다릴 주소 (다른 장치에서 접속하려면 0.0.0.0)")
     p.add_argument("--port", type=int, default=d.port)
-    p.add_argument("--rate", type=float, default=d.rate_hz, help="발행 주기 Hz")
+    p.add_argument("--rate", type=float, default=d.rate_hz, help="/odom·/safety_state 발행 주기 Hz")
+    p.add_argument("--scan-rate", type=float, default=d.scan_rate_hz, help="/scan 발행 주기 Hz (실측 7.6)")
+    p.add_argument("--scan-gap", type=scan_gap, metavar="주기:길이",
+                   help="/scan 끊김 흉내(초). 예: 60:7 은 60초마다 7초 끊김 (실측: 몇 분에 한 번 약 7초)")
     p.add_argument("--cmd-timeout", type=float, default=d.cmd_timeout_s)
     p.add_argument("--max-linear", type=float, default=d.max_linear)
     p.add_argument("--max-angular", type=float, default=d.max_angular)
@@ -420,7 +443,8 @@ def parse_args(argv: Optional[list[str]] = None) -> tuple[Config, Optional[Path]
     p.add_argument("--log", type=Path, help="기록을 덧붙일 JSON Lines 파일 (저장소 밖 경로 권장)")
     p.add_argument("--quiet", action="store_true", help="기록을 화면에 출력하지 않음")
     a = p.parse_args(argv)
-    cfg = Config(host=a.host, port=a.port, rate_hz=a.rate, cmd_timeout_s=a.cmd_timeout,
+    cfg = Config(host=a.host, port=a.port, rate_hz=a.rate,
+                 scan_rate_hz=a.scan_rate, scan_gap=a.scan_gap, cmd_timeout_s=a.cmd_timeout,
                  max_linear=a.max_linear, max_angular=a.max_angular, scan_points=a.scan_points,
                  range_min=a.range_min, range_max=a.range_max, front_wall_m=a.front_wall,
                  half_width_m=a.half_width, simulate=not a.no_sim,

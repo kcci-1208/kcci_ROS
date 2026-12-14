@@ -63,13 +63,14 @@ def auth_middleware(token: str):
 
 def build_status(link: RobotLink, relay: Optional[Relay] = None) -> dict:
     """규약 C `GET /api/status` 응답 (docs/interfaces.md §4 예시 형식)."""
-    robot_ok = link.link_state() == "ok"
+    # 라이다만 끊겼을 때도 비상정지 같은 안전 상태는 보여야 하므로 pi1_robot이 아니라 해당 토픽으로 판단한다
+    safety_ok = link.connected and link.fresh("/safety_state")
     return {
         # 자동 모드 값은 web 2.4에서 relay.auto·relay.state로 채운다
         "auto": {"enabled": False, "state": None, "reason": None, "front_m": None, "person": None},
         "odom": link.odom(),
-        # [제안] 로봇이 끊겼으면 마지막 값 대신 "unknown". 값 목록은 규약 A(safety 1.1)에서 확정
-        "safety": (link.safety() or "unknown") if robot_ok else "unknown",
+        # [제안] 안전 상태가 안 오면 마지막 값 대신 "unknown". 값 목록은 규약 A(safety 1.1)에서 확정
+        "safety": (link.safety() or "unknown") if safety_ok else "unknown",
         "links": {
             # 이 요청이 들어왔다는 것 자체가 PC↔서버 연결. 끊김 판정은 web 2.3
             "pc_pi1": "ok",
@@ -167,7 +168,7 @@ def main() -> None:
     ap.add_argument("--robot-url", default="ws://127.0.0.1:9090",
                     help="[미정] 로봇 rosbridge 주소 (기본: 가짜 로봇)")
     ap.add_argument("--stale", type=float, default=1.0,
-                    help="[제안] 로봇 값이 이 시간(초) 동안 안 오면 lost")
+                    help="[제안] /odom 등이 이 시간(초) 동안 안 오면 lost (/scan은 규약 A의 0.5초)")
     ap.add_argument("--estop-timeout", type=float, default=1.0,
                     help="[제안] 로봇이 비상정지에 이 시간(초) 안에 답하지 않으면 503")
     ap.add_argument("--judge-host", default="127.0.0.1",

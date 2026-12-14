@@ -26,6 +26,7 @@ TOPICS = {
 }
 # 규약 A: 10 Hz로 줄여 구독한다. 실측 /odom은 180~200 Hz라 줄이지 않으면 로봇 CPU·Wi-Fi 부하가 크다 (docs/baseline.md §1)
 THROTTLE_MS = 100
+SCAN_TIMEOUT = 0.5    # 규약 A-5: /scan이 이만큼 없으면 로봇 끊김
 CMD_TOPIC = "/cmd_vel_auto"
 CMD_TYPE = "geometry_msgs/Twist"
 SEND_TIMEOUT = 0.3   # [제안] 이 시간 안에 보내지 못한 명령은 버린다 (규약 A watchdog 0.5초보다 짧게)
@@ -45,7 +46,9 @@ class Latest:
 class RobotLink:
     url: str = "ws://127.0.0.1:9090"   # [미정] 로봇 rosbridge 주소·포트는 규약 A [결정 필요]
     retry_s: float = 1.0                # pi-hub spec: 1초마다 재접속
-    stale_s: float = 1.0                # [제안] 이 시간 동안 값이 안 오면 끊김(lost)으로 본다
+    connect_timeout_s: float = 1.0      # [제안] 접속 시도 1번의 제한 시간. 꺼진 로봇 때문에 재접속이 밀리지 않게 한다
+    heartbeat_s: float = 1.0            # [제안] 이 시간 동안 조용하면 ping. 절반 시간 안에 답이 없으면 끊고 재접속
+    stale_s: float = 1.0                # [제안] 이 시간 동안 값이 안 오면 끊김(lost)으로 본다 (/scan은 SCAN_TIMEOUT)
     latest: dict = field(default_factory=lambda: {t: Latest() for t in TOPICS})
     connected: bool = False
     ever_connected: bool = False
@@ -74,8 +77,11 @@ class RobotLink:
 
     async def _run(self) -> None:
         while True:
+            started = time.monotonic()
             try:
-                async with self._session.ws_connect(self.url, heartbeat=None) as ws:
+                async with asyncio.timeout(self.connect_timeout_s):
+                    conn = await self._session.ws_connect(self.url, heartbeat=self.heartbeat_s)
+                async with conn as ws:
                     self._ws = ws
                     self.connected = self.ever_connected = True
                     log.info("로봇 연결: %s", self.url)
@@ -98,9 +104,10 @@ class RobotLink:
                 self._ready = False
                 self._fail_pending("로봇 연결 끊김")
             if self.connected:
-                log.warning("로봇 연결 끊김, %.1f초 뒤 재접속", self.retry_s)
+                log.warning("로봇 연결 끊김, %.1f초마다 재접속", self.retry_s)
             self.connected = False
-            await asyncio.sleep(self.retry_s)
+            # 시도를 시작한 때부터 세어 시도 간격을 retry_s로 맞춘다
+            await asyncio.sleep(max(0.0, started + self.retry_s - time.monotonic()))
 
     def _fail_pending(self, reason: str) -> None:
         for fut in self._pending.values():
@@ -167,7 +174,8 @@ class RobotLink:
     # ---- 상태 읽기 ----
     def fresh(self, topic: str) -> bool:
         t = self.latest[topic].t
-        return t is not None and time.monotonic() - t <= self.stale_s
+        limit = SCAN_TIMEOUT if topic == "/scan" else self.stale_s
+        return t is not None and time.monotonic() - t <= limit
 
     def sensor_state(self, topic: str) -> str:
         """규약 C `sensors` 값: ok / lost / none"""
@@ -176,8 +184,8 @@ class RobotLink:
         return "ok" if self.connected and self.fresh(topic) else "lost"
 
     def link_state(self) -> str:
-        """규약 C `links.pi1_robot` 값: ok / lost / none"""
-        if self.connected and any(self.fresh(t) for t in TOPICS):
+        """규약 C `links.pi1_robot` 값: ok / lost / none. 연결이 끊기거나 /scan이 0.5초 없으면 lost"""
+        if self.connected and self.fresh("/scan"):
             return "ok"
         return "lost" if self.ever_connected else "none"
 

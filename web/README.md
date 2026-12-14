@@ -8,12 +8,14 @@
 - 인터페이스: [docs/interfaces.md](../docs/interfaces.md) 규약 A(로봇), B(판단), C(브라우저)
 - 담당: HSJ (서버 영역)
 
-## api/ (web 2.1 골격)
+## api/ (웹 API와 중계기)
 
 | 파일 | 내용 |
 |---|---|
 | `stella_web.py` | 웹 API (규약 C). `GET /api/status`, `POST /api/estop`, `/api/` 토큰 인증 |
-| `robot_link.py` | 로봇 rosbridge 접속 (규약 A). `/scan`·`/odom`·`/safety_state` 최신 값 보관, 1초마다 재접속, 서비스 호출(`/estop`). 중계기(pi-hub 4.7)도 쓸 예정 |
+| `robot_link.py` | 로봇 rosbridge 접속 (규약 A). `/scan`·`/odom`·`/safety_state` 최신 값 보관, 10 Hz로 줄여 구독, 1초마다 재접속, `/cmd_vel_auto` 발행, 서비스 호출(`/estop`) |
+| `relay.py` | 중계기 (pi-hub 4.7, 규약 A ↔ B). 판단 접속 대기, `sensor`·`enable` 송신, `cmd`·`state` 수신. `stella_web.py`가 함께 실행 |
+| `test_relay.py` | 가짜 로봇과 시험용 판단을 붙여 중계·정지·끊김 확인 |
 | `test_stella_web.py` | 가짜 로봇을 띄워 `GET /api/status` 확인 |
 
 웹 라이브러리는 aiohttp를 씁니다 `[제안]` (`requirements.txt`).
@@ -41,6 +43,10 @@ curl -H "Authorization: Bearer <토큰>" http://127.0.0.1:8080/api/status
 | `--robot-url` | `ws://127.0.0.1:9090` | `[미정]` 로봇 rosbridge 주소 (규약 A) |
 | `--stale` | `1.0` | `[제안]` 로봇 값이 이 시간(초) 동안 안 오면 `lost` |
 | `--estop-timeout` | `1.0` | `[제안]` 로봇이 비상정지에 이 시간(초) 안에 답하지 않으면 `503` |
+| `--judge-host` | `127.0.0.1` | `[제안]` 이 컴퓨터만. 파이2가 접속하려면 `0.0.0.0` (아래 주의) |
+| `--judge-port` | `8765` | `[제안]` 판단을 기다릴 포트. `hub/judge_client.py` 기본값과 같음 |
+| `--judge-version` | `B-0.2` | 규약 B 버전. 지금 `hub/`는 `B-0.1`이라 붙여 시험할 때는 `B-0.1`로 맞춤 |
+| `--max-v` | `0.15` | `[결정 필요]` 판단 `cmd`의 `v` 상한(m/s). 넘으면 무시 |
 | `--no-auth` | 꺼짐 | `[제안]` 토큰 인증 끄기 (시험용) |
 
 비상정지 (web 2.5)
@@ -53,6 +59,16 @@ curl -X POST -H "Authorization: Bearer <토큰>" -H "Content-Type: application/j
 - 로봇이 연결되어 있지 않거나 `--estop-timeout` 안에 답하지 않으면 `503 {"error":"estop_not_confirmed"}`. 로봇이 `success:false`로 답해도 `503` `[제안]`.
 - 요청 형식이 틀리면 `400 {"error":"bad_request"}` `[제안]`.
 
+중계기 (pi-hub 4.7)
+
+- 판단에 0.1초마다 `sensor`를 보냅니다. 로봇이 끊겼거나 `/scan`이 0.5초 동안 없으면 `robot_ok:false`입니다. `/scan`은 약 7.6 Hz라 같은 스캔이 다시 나갈 수 있습니다.
+- 로봇에는 정지 중에도 0.1초마다 `/cmd_vel_auto`를 보냅니다. 값이 바뀌면 바로 보냅니다 `[제안]`.
+- 자동 모드가 꺼져 있거나 `[제안]`, 판단이 끊겼거나, `cmd`가 0.5초 동안 없으면 로봇에 0을 보냅니다. 뒤의 두 경우에는 자동 모드도 끄고, 다시 켜기 전에는 움직이지 않습니다.
+- 판단은 1개만 받습니다 `[제안]`. 이미 붙어 있으면 새 접속을 거절합니다.
+- `scan`은 줄이지 않고 보내고 `[제안]`, 측정 범위를 벗어난 값은 `null`로 바꿉니다.
+- 자동 모드를 켜는 API는 아직 없습니다(web 2.3). 지금은 시험 코드에서만 켭니다.
+- **주의:** 규약 B에는 판단 접속 인증이 없습니다. `--judge-host 0.0.0.0`으로 열면 같은 네트워크의 다른 기기도 판단으로 접속할 수 있습니다 `[미정]`.
+
 시험: `python -m unittest discover -s web/api -v`
 
 Windows에서 `pip install -r requirements.txt`가 cp949 오류를 내면 `$env:PYTHONUTF8="1"`을 먼저 실행합니다.
@@ -60,7 +76,8 @@ Windows에서 `pip install -r requirements.txt`가 cp949 오류를 내면 `$env:
 ### 아직 없는 것
 
 - `POST /api/auto`(2.3). 비상정지 시 자동 모드 끄기도 2.3에서 붙임 `[미정]`
-- `auto`(판단 상태)와 `links.pi1_pi2`: 판단 연결(pi-hub 4.7) 이후. 지금은 `enabled:false`, `none`
+- `auto`(판단 상태): web 2.4에서 채움. 지금은 `enabled:false`
+- 영상 `frame`과 `frame_req` 처리: pi-hub 4.9
 - `sensors.camera`: 영상(pi-hub 4.8·4.9) 이후. 지금은 `none`
 - `links.pc_pi1`: 요청이 들어오면 `ok`로 보냄. 브라우저 끊김 판정은 2.3
 - `safety`: 로봇이 끊기면 `unknown` `[제안]`. 값 목록은 규약 A(safety 1.1)에서 확정

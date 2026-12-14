@@ -1,0 +1,251 @@
+"""stella_safety.core 단위 테스트. ROS 없이 `python -m unittest` 로 돈다."""
+
+import math
+import unittest
+
+from stella_safety.core import (
+    MODE_BOOT,
+    MODE_ESTOP,
+    MODE_OK,
+    MODE_TIMEOUT,
+    Params,
+    SafetyCore,
+    clamp,
+    front_min_distance,
+)
+
+
+def make_core(**overrides):
+    """스캔이 정상으로 들어오는 상태의 코어. 근접 정지 시험이 아니면 앞이 멀리 비어 있다."""
+    core = SafetyCore(Params(**overrides))
+    core.on_scan(5.0, now=0.0)
+    return core
+
+
+class BootTest(unittest.TestCase):
+    def test_boot_outputs_zero_until_first_command(self):
+        core = make_core()
+        out = core.step(now=0.1)
+        self.assertEqual((out.v, out.w, out.mode), (0.0, 0.0, MODE_BOOT))
+        self.assertIsNone(out.last_cmd_age)
+
+    def test_first_command_starts_motion(self):
+        core = make_core()
+        core.on_cmd(0.1, 0.0, now=1.0)
+        out = core.step(now=1.05)
+        self.assertEqual(out.mode, MODE_OK)
+        self.assertAlmostEqual(out.v, 0.1)
+
+
+class TimeoutTest(unittest.TestCase):
+    def test_zero_after_timeout(self):
+        core = make_core()
+        core.on_scan(5.0, now=1.0)
+        core.on_cmd(0.1, 0.5, now=1.0)
+        # 0.5초 이내: 계속 움직임
+        out = core.step(now=1.4)
+        self.assertEqual(out.mode, MODE_OK)
+        self.assertAlmostEqual(out.v, 0.1)
+        # 0.5초를 넘기면 0 + timeout
+        core.on_scan(5.0, now=1.55)
+        out = core.step(now=1.6)
+        self.assertEqual((out.v, out.w, out.mode), (0.0, 0.0, MODE_TIMEOUT))
+        self.assertAlmostEqual(out.last_cmd_age, 0.6)
+
+    def test_zero_keeps_being_published_while_timed_out(self):
+        core = make_core()
+        core.on_cmd(0.1, 0.0, now=0.0)
+        for t in (0.6, 1.0, 5.0, 60.0):
+            core.on_scan(5.0, now=t)
+            out = core.step(now=t)
+            self.assertEqual((out.v, out.w, out.mode), (0.0, 0.0, MODE_TIMEOUT))
+
+    def test_new_command_resumes_after_timeout(self):
+        core = make_core()
+        core.on_cmd(0.1, 0.0, now=0.0)
+        core.on_scan(5.0, now=1.0)
+        self.assertEqual(core.step(now=1.0).mode, MODE_TIMEOUT)
+        core.on_cmd(0.1, 0.0, now=1.1)
+        self.assertEqual(core.step(now=1.15).mode, MODE_OK)
+
+    def test_nan_command_is_ignored_and_times_out(self):
+        core = make_core()
+        self.assertTrue(core.on_cmd(0.1, 0.0, now=0.0))
+        self.assertFalse(core.on_cmd(float('nan'), 0.0, now=0.4))
+        self.assertFalse(core.on_cmd(0.1, float('inf'), now=0.45))
+        core.on_scan(5.0, now=0.6)
+        out = core.step(now=0.6)       # 마지막 유효 명령은 now=0.0
+        self.assertEqual((out.v, out.mode), (0.0, MODE_TIMEOUT))
+
+
+class LimitTest(unittest.TestCase):
+    def test_linear_is_clamped_both_directions(self):
+        core = make_core(max_linear=0.2)
+        core.on_cmd(1.0, 0.0, now=0.0)
+        self.assertAlmostEqual(core.step(now=0.1).v, 0.2)
+        core.on_cmd(-1.0, 0.0, now=0.2)
+        self.assertAlmostEqual(core.step(now=0.3).v, -0.2)
+
+    def test_angular_is_clamped(self):
+        core = make_core(max_angular=1.5)
+        core.on_cmd(0.0, 9.0, now=0.0)
+        self.assertAlmostEqual(core.step(now=0.1).w, 1.5)
+        core.on_cmd(0.0, -9.0, now=0.2)
+        self.assertAlmostEqual(core.step(now=0.3).w, -1.5)
+
+    def test_values_below_limit_pass_through(self):
+        core = make_core()
+        core.on_cmd(0.1, -0.7, now=0.0)
+        out = core.step(now=0.1)
+        self.assertAlmostEqual(out.v, 0.1)
+        self.assertAlmostEqual(out.w, -0.7)
+
+    def test_clamp_helper(self):
+        self.assertEqual(clamp(5, 2), 2)
+        self.assertEqual(clamp(-5, 2), -2)
+        self.assertEqual(clamp(1, 2), 1)
+
+
+class EstopTest(unittest.TestCase):
+    def test_estop_overrides_auto_even_if_commands_keep_coming(self):
+        core = make_core()
+        core.on_cmd(0.15, 0.3, now=0.0)
+        core.set_estop(True)
+        for t in (0.1, 0.2, 0.3):
+            core.on_cmd(0.15, 0.3, now=t)       # 입력이 계속 들어와도
+            out = core.step(now=t)
+            self.assertEqual((out.v, out.w, out.mode), (0.0, 0.0, MODE_ESTOP))
+
+    def test_estop_blocks_even_at_boot(self):
+        core = make_core()
+        core.set_estop(True)
+        self.assertEqual(core.step(now=0.1).mode, MODE_ESTOP)
+
+    def test_estop_stays_until_explicit_release(self):
+        core = make_core()
+        core.on_cmd(0.1, 0.0, now=0.0)
+        core.set_estop(True)
+        core.on_scan(5.0, now=100.0)
+        core.on_cmd(0.1, 0.0, now=100.0)
+        self.assertEqual(core.step(now=100.0).mode, MODE_ESTOP)   # 시간이 지나도 풀리지 않음
+        core.set_estop(False)
+        out = core.step(now=100.05)
+        self.assertEqual(out.mode, MODE_OK)
+        self.assertAlmostEqual(out.v, 0.1)
+
+    def test_release_without_fresh_command_is_timeout(self):
+        core = make_core()
+        core.on_cmd(0.1, 0.0, now=0.0)
+        core.set_estop(True)
+        core.on_scan(5.0, now=10.0)
+        core.set_estop(False)
+        self.assertEqual(core.step(now=10.0).mode, MODE_TIMEOUT)
+
+
+class ProximityTest(unittest.TestCase):
+    def test_forward_blocked_when_front_is_close(self):
+        core = make_core(front_stop_m=0.25)
+        core.on_scan(0.20, now=0.0)
+        core.on_cmd(0.1, 0.4, now=0.0)
+        out = core.step(now=0.05)
+        self.assertEqual(out.mode, MODE_OK)
+        self.assertEqual(out.v, 0.0)
+        self.assertAlmostEqual(out.w, 0.4)       # 회전은 허용
+        self.assertTrue(out.blocked_forward)
+
+    def test_reverse_is_allowed_when_front_is_close(self):
+        core = make_core()
+        core.on_scan(0.10, now=0.0)
+        core.on_cmd(-0.1, 0.0, now=0.0)
+        out = core.step(now=0.05)
+        self.assertAlmostEqual(out.v, -0.1)
+        self.assertFalse(out.blocked_forward)
+
+    def test_forward_allowed_when_front_is_clear(self):
+        core = make_core(front_stop_m=0.25)
+        core.on_scan(0.30, now=0.0)
+        core.on_cmd(0.1, 0.0, now=0.0)
+        self.assertAlmostEqual(core.step(now=0.05).v, 0.1)
+
+    def test_exactly_at_threshold_is_not_blocked(self):
+        core = make_core(front_stop_m=0.25)
+        core.on_scan(0.25, now=0.0)
+        core.on_cmd(0.1, 0.0, now=0.0)
+        self.assertAlmostEqual(core.step(now=0.05).v, 0.1)
+
+    def test_no_valid_front_reading_is_treated_as_clear(self):
+        core = make_core()
+        core.on_scan(None, now=0.0)
+        core.on_cmd(0.1, 0.0, now=0.0)
+        self.assertAlmostEqual(core.step(now=0.05).v, 0.1)
+
+    def test_proximity_can_be_disabled(self):
+        core = make_core(proximity_enabled=False)
+        core.on_scan(0.05, now=0.0)
+        core.on_cmd(0.1, 0.0, now=0.0)
+        self.assertAlmostEqual(core.step(now=0.05).v, 0.1)
+
+    def test_no_scan_yet_blocks_forward(self):
+        core = SafetyCore(Params())              # 스캔을 한 번도 못 받음
+        core.on_cmd(0.1, 0.0, now=0.0)
+        out = core.step(now=0.05)
+        self.assertEqual(out.v, 0.0)
+        self.assertTrue(out.blocked_forward)
+
+    def test_scan_gap_blocks_forward_then_recovers(self):
+        core = SafetyCore(Params(scan_timeout_s=2.0))
+        core.on_scan(5.0, now=0.0)
+        # 스캔이 2초 안: 전진 가능
+        core.on_cmd(0.1, 0.0, now=1.9)
+        self.assertAlmostEqual(core.step(now=1.95).v, 0.1)
+        # 2초를 넘기면(라이다 끊김) 전진만 막힘, 명령은 살아 있어도
+        core.on_cmd(0.1, 0.3, now=2.4)
+        out = core.step(now=2.45)
+        self.assertEqual(out.v, 0.0)
+        self.assertAlmostEqual(out.w, 0.3)
+        self.assertTrue(out.blocked_forward)
+        # 스캔이 돌아오면 다시 전진 가능
+        core.on_scan(5.0, now=7.0)
+        core.on_cmd(0.1, 0.0, now=7.0)
+        self.assertAlmostEqual(core.step(now=7.05).v, 0.1)
+
+
+class FrontMinDistanceTest(unittest.TestCase):
+    INC = math.radians(10)       # 10도 간격, -180 ~ 170 도 (36개)
+
+    def _ranges(self, default=5.0, **at_deg):
+        ranges = [default] * 36
+        for deg, r in at_deg.items():
+            ranges[(int(deg[1:]) + 180) // 10] = r
+        return ranges
+
+    def test_closest_reading_in_front_window(self):
+        r = self._ranges(d0=0.8, d20=0.4)     # 정면 0도 0.8 m, 20도 0.4 m
+        got = front_min_distance(r, -math.pi, self.INC, 30.0, 0.12, 10.0)
+        self.assertAlmostEqual(got, 0.4)
+
+    def test_obstacle_beside_robot_is_ignored(self):
+        r = self._ranges(d90=0.2, d170=0.2)  # 옆·뒤의 가까운 물체
+        got = front_min_distance(r, -math.pi, self.INC, 30.0, 0.12, 10.0)
+        self.assertAlmostEqual(got, 5.0)
+
+    def test_invalid_values_are_ignored(self):
+        r = self._ranges(d0=0.0, d10=float('nan'), d20=float('inf'))
+        got = front_min_distance(r, -math.pi, self.INC, 30.0, 0.12, 10.0)
+        self.assertAlmostEqual(got, 5.0)       # 남은 유효값(±30도 안의 5.0)
+
+    def test_none_when_nothing_valid_in_window(self):
+        r = [0.0] * 36
+        self.assertIsNone(front_min_distance(r, -math.pi, self.INC, 30.0, 0.12, 10.0))
+
+    def test_scan_in_zero_to_two_pi_is_handled(self):
+        # 0 ~ 2pi 로 내보내는 라이다: 정면 근처 값은 index 0 과 마지막 쪽에 있다
+        r = [5.0] * 36
+        r[0] = 0.35               # 0도
+        r[35] = 0.30              # 350도 = -10도
+        got = front_min_distance(r, 0.0, self.INC, 30.0, 0.12, 10.0)
+        self.assertAlmostEqual(got, 0.30)
+
+
+if __name__ == '__main__':
+    unittest.main()

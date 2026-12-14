@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import json
 import math
 import sys
@@ -75,7 +77,7 @@ class MockRobotTest(unittest.IsolatedAsyncioTestCase):
         return [e for e in self.rec.events if e["event"] == name]
 
     # ---- 시험 ----
-    async def test_subscribe_three_topics_at_10hz(self):
+    async def test_subscribe_three_topics_at_measured_rates(self):
         for topic, typ in mr.PUBLISHED_TOPICS.items():
             await self.send(op="subscribe", topic=topic, type=typ, throttle_rate=100)
         counts = dict.fromkeys(mr.PUBLISHED_TOPICS, 0)
@@ -88,7 +90,24 @@ class MockRobotTest(unittest.IsolatedAsyncioTestCase):
             if m.get("op") == "publish":
                 counts[m["topic"]] += 1
         for topic, n in counts.items():
-            self.assertTrue(16 <= n <= 24, f"{topic}: 2초에 {n}개 (기대 약 20개)")
+            lo, hi = (13, 17) if topic == mr.SCAN_TOPIC else (16, 24)      # /scan은 실측 7.6 Hz
+            self.assertTrue(lo <= n <= hi, f"{topic}: 2초에 {n}개 (기대 {lo}~{hi}개)")
+
+    async def test_scan_gap_stops_only_scan(self):
+        self.cfg.scan_gap = (3600.0, 3599.9)    # 시작 0.1초 뒤부터 계속 끊김
+        self.robot._started = time.monotonic() - 1.0
+        for topic in (mr.SCAN_TOPIC, mr.ODOM_TOPIC):
+            await self.send(op="subscribe", topic=topic)
+        for _ in range(5):
+            self.assertEqual(json.loads(await asyncio.wait_for(self.ws.recv(), 1))["topic"], mr.ODOM_TOPIC)
+        self.cfg.scan_gap = None
+        await self.recv_until(lambda m: m.get("topic") == mr.SCAN_TOPIC)
+
+    def test_scan_gap_option(self):
+        self.assertEqual(mr.parse_args(["--scan-gap", "60:7"])[0].scan_gap, (60.0, 7.0))
+        for bad in ("7", "7:60", "0:0", "a:b"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                mr.parse_args(["--scan-gap", bad])
 
     async def test_scan_shape_and_virtual_corridor(self):
         await self.send(op="subscribe", topic=mr.SCAN_TOPIC)

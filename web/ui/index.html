@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>STELLA N2 관제</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>STELLA N2 관제</h1>
+    <p id="notice" role="status">서버에 연결하는 중</p>
+    <button id="forget" type="button" hidden>토큰 지우기</button>
+  </header>
+
+  <form id="login" hidden>
+    <label for="token">접속 토큰</label>
+    <input id="token" type="password" autocomplete="off" required>
+    <button type="submit">접속</button>
+    <p id="login-error" role="alert"></p>
+  </form>
+
+  <main id="panel" hidden>
+    <section class="controls" aria-label="조작">
+      <button id="estop" class="estop" type="button">비상정지</button>
+      <button id="auto-start" type="button">자동 시작</button>
+      <button id="auto-stop" type="button">자동 정지</button>
+      <button id="estop-release" class="release" type="button">비상정지 해제</button>
+      <p id="blocked" role="status"></p>
+      <p id="result" role="alert"></p>
+    </section>
+
+    <section id="stopped" class="stopped" role="alert" hidden></section>
+
+    <section>
+      <h2>연결</h2>
+      <dl>
+        <div><dt>PC ↔ 서버</dt><dd data-field="links.pc_pi1">–</dd></div>
+        <div><dt>서버 ↔ 로봇</dt><dd data-field="links.pi1_robot">–</dd></div>
+        <div><dt>서버 ↔ 판단</dt><dd data-field="links.pi1_pi2">–</dd></div>
+      </dl>
+    </section>
+
+    <section>
+      <h2>자동 주행</h2>
+      <dl>
+        <div><dt>자동 모드</dt><dd data-field="auto.enabled">–</dd></div>
+        <div><dt>상태</dt><dd data-field="auto.state">–</dd></div>
+        <div><dt>정지 이유</dt><dd data-field="auto.reason">–</dd></div>
+        <div><dt>전방 거리</dt><dd data-field="auto.front_m">–</dd></div>
+        <div><dt>사람</dt><dd data-field="auto.person">–</dd></div>
+      </dl>
+    </section>
+
+    <section>
+      <h2>로봇</h2>
+      <dl>
+        <div><dt>안전 상태</dt><dd data-field="safety">–</dd></div>
+        <div><dt>위치 x</dt><dd data-field="odom.x">–</dd></div>
+        <div><dt>위치 y</dt><dd data-field="odom.y">–</dd></div>
+        <div><dt>방향</dt><dd data-field="odom.yaw">–</dd></div>
+        <div><dt>속도</dt><dd data-field="odom.v">–</dd></div>
+        <div><dt>회전 속도</dt><dd data-field="odom.w">–</dd></div>
+      </dl>
+    </section>
+
+    <section>
+      <h2>센서</h2>
+      <dl>
+        <div><dt>라이다</dt><dd data-field="sensors.scan">–</dd></div>
+        <div><dt>주행 기록</dt><dd data-field="sensors.odom">–</dd></div>
+        <div><dt>카메라</dt><dd data-field="sensors.camera">–</dd></div>
+      </dl>
+    </section>
+  </main>
+</body>
+</html>

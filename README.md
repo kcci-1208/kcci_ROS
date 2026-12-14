@@ -2,7 +2,7 @@
 
 # kcci_ROS
 
-STELLA N2(ODROID-C4, Ubuntu 22.04)가 복도에서 장애물·사람을 감지해 정지하고 방향을 바꿔 돌아가는 자율 주행 시연을 만드는 프로젝트입니다.
+STELLA N2(ODROID-C4, Ubuntu MATE 20.04 + ROS2 Foxy)가 복도에서 장애물·사람을 감지해 정지하고 방향을 바꿔 돌아가는 자율 주행 시연을 만드는 프로젝트입니다.
 구성: **로봇(ODROID) ↔ 서버(라즈베리파이 1번: 웹·중계) ↔ 판단(라즈베리파이 2번)**, PC(브라우저)는 서버에 접속. 판단은 로봇과 직접 연결하지 않고 모든 값과 명령이 서버를 거칩니다(장치 4개, 규약 3개). 기간: 2026-12-07 ~ 12-23.
 
 ## 문서
@@ -15,6 +15,7 @@ STELLA N2(ODROID-C4, Ubuntu 22.04)가 복도에서 장애물·사람을 감지�
 | [docs/schedule.md](docs/schedule.md) | 날짜 × 영역별 할 일과 예상 시간 |
 | [docs/architecture.md](docs/architecture.md) | 시스템 구성 (장치 4개, 규약 3개), 네트워크, 안전 계층 |
 | [docs/interfaces.md](docs/interfaces.md) | 규약 A·B·C: 장치 사이 메시지와 웹 API |
+| [docs/web-guide.md](docs/web-guide.md) | 웹 서버 사용설명서: 켜는 법, 화면 보는 법, 시험 시나리오 |
 | [docs/team.md](docs/team.md) | 팀 운영: 영역 할당, 브랜치, PR, Slack |
 | [docs/proposal.md](docs/proposal.md) | 제출용 기획서(양식, 12/03) |
 | [openspec/project.md](openspec/project.md) | 프로젝트 맥락과 구조 결정 |
@@ -38,4 +39,4 @@ STELLA N2(ODROID-C4, Ubuntu 22.04)가 복도에서 장애물·사람을 감지�
 `main` ← `dev` ← 개인 브랜치(`HSJ`, `JSH`, `CJW`). PR로만 병합합니다.
 
 ## 상태
-1단계(파이 간 통신 시험, 12/07~12/09)를 진행했고, 12/10에 규약과 영역 담당을 정한 뒤 각 영역을 가짜 상대로 개발합니다. 로봇은 Ubuntu 22.04로 다시 설치했고 rosbridge 연결 시험을 진행 중입니다. 진행률은 `openspec list`로 확인합니다.
+1단계(파이 간 통신 시험, 12/07~12/09)를 진행했고, 12/10에 규약과 영역 담당을 정한 뒤 각 영역을 가짜 상대로 개발합니다. 로봇은 12/10에 Ubuntu 22.04로 다시 설치했다가, 라이다 끊김이 반복되어 12/14에 제조사 지원 버전(20.04, Foxy)으로 되돌리기로 했습니다. 20.04에서 설정과 rosbridge 연결을 다시 확인할 예정입니다. 진행률은 `openspec list`로 확인합니다.

@@ -4,7 +4,8 @@
   아직 연결하지 않아 비어 있는 값으로 보낸다.
 - web 2.2 토큰 인증: `/api/` 요청은 `Authorization: Bearer <토큰>`이 맞아야 하고, 아니면 `401`.
   토큰은 환경 변수 `STELLA_WEB_TOKEN` [제안]에서만 읽는다.
-`POST /api/auto`(2.3), `POST /api/estop`(2.5)은 다음 작업이다.
+- web 2.5 `POST /api/estop`: 판단을 거치지 않고 로봇 `/estop`을 바로 호출. 응답 없으면 `503`.
+`POST /api/auto`(2.3)는 다음 작업이다.
 
 실행 (저장소 루트에서, 가짜 로봇을 먼저 띄운 뒤):
     STELLA_WEB_TOKEN=<토큰> python web/api/stella_web.py --robot-url ws://127.0.0.1:9090
@@ -22,11 +23,13 @@ from typing import Optional
 from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from robot_link import RobotLink  # noqa: E402
+from robot_link import RobotLink, RobotUnavailable  # noqa: E402
 
 log = logging.getLogger("stella_web")
 
 LINK_KEY = web.AppKey("robot_link", RobotLink)
+ESTOP_TIMEOUT_KEY = web.AppKey("estop_timeout", float)
+ESTOP_SERVICE = "/estop"  # 규약 A: std_srvs/SetBool
 TOKEN_ENV = "STELLA_WEB_TOKEN"  # [제안] 환경 변수 이름
 
 
@@ -79,11 +82,42 @@ async def get_status(request: web.Request) -> web.Response:
     return web.json_response(build_status(request.app[LINK_KEY]))
 
 
-def create_app(link: RobotLink, token: Optional[str]) -> web.Application:
+async def post_estop(request: web.Request) -> web.Response:
+    """규약 C `POST /api/estop` (web 2.5). 판단을 거치지 않고 로봇 `/estop`을 바로 호출한다.
+
+    요청 {"engage": true|false} → 응답 {"engaged": true|false}.
+    로봇이 연결되어 있지 않거나 시간 안에 응답하지 않으면 503 (규약 C-3).
+    [제안] 로봇이 success:false로 답해도 503, 요청 형식이 틀리면 400.
+    [미정] 비상정지 시 자동 모드 끄기는 web 2.3(자동 모드)에서 붙인다.
+    """
+    try:
+        body = await request.json()
+    except ValueError:
+        return error(400, "bad_request")
+    engage = body.get("engage") if isinstance(body, dict) else None
+    if not isinstance(engage, bool):
+        return error(400, "bad_request")
+    link = request.app[LINK_KEY]
+    try:
+        values = await link.call_service(ESTOP_SERVICE, {"data": engage},
+                                         request.app[ESTOP_TIMEOUT_KEY])
+    except RobotUnavailable as e:
+        log.error("비상정지 %s 확인 안 됨: %s", "발동" if engage else "해제", e)
+        return error(503, "estop_not_confirmed")
+    if not values.get("success"):
+        log.error("비상정지 %s 실패: %s", "발동" if engage else "해제", values.get("message"))
+        return error(503, "estop_not_confirmed")
+    log.warning("비상정지 %s (로봇 확인: %s)", "발동" if engage else "해제", values.get("message"))
+    return web.json_response({"engaged": engage})
+
+
+def create_app(link: RobotLink, token: Optional[str], estop_timeout_s: float = 1.0) -> web.Application:
     """token이 None이면 인증 없이 연다 (시험·로컬 확인용 `--no-auth`)."""
     app = web.Application(middlewares=[auth_middleware(token)] if token else [])
     app[LINK_KEY] = link
+    app[ESTOP_TIMEOUT_KEY] = estop_timeout_s
     app.router.add_get("/api/status", get_status)
+    app.router.add_post("/api/estop", post_estop)
 
     async def lifecycle(app: web.Application):
         await link.start()
@@ -103,6 +137,8 @@ def main() -> None:
                     help="[미정] 로봇 rosbridge 주소 (기본: 가짜 로봇)")
     ap.add_argument("--stale", type=float, default=1.0,
                     help="[제안] 로봇 값이 이 시간(초) 동안 안 오면 lost")
+    ap.add_argument("--estop-timeout", type=float, default=1.0,
+                    help="[제안] 로봇이 비상정지에 이 시간(초) 안에 답하지 않으면 503")
     ap.add_argument("--no-auth", action="store_true",
                     help="[제안] 토큰 인증 끄기. 이 컴퓨터에서 시험할 때만 쓴다")
     args = ap.parse_args()
@@ -115,7 +151,7 @@ def main() -> None:
         # [제안] 인증 없이 열리는 사고를 막기 위해 토큰이 없으면 시작하지 않는다
         sys.exit(f"환경 변수 {TOKEN_ENV}이(가) 없습니다. 토큰을 설정하거나 시험용이면 --no-auth를 쓰세요.")
     link = RobotLink(url=args.robot_url, stale_s=args.stale)
-    web.run_app(create_app(link, token), host=args.host, port=args.port)
+    web.run_app(create_app(link, token, args.estop_timeout), host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

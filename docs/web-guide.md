@@ -84,10 +84,39 @@ $env:PYTHONUTF8="1"
    python web/api/stella_web.py --host 0.0.0.0 --judge-host 0.0.0.0 --judge-version B-0.1 --robot-url ws://<로봇 주소>:<포트>
    ```
    가짜 로봇을 쓰려면 다른 터미널에서 `python tools/mock_robot/mock_robot.py --quiet`를 켜고 `--robot-url`을 뺍니다.
-3. 파이2에서 판단을 켭니다: `hub` 폴더에서 `python3 judge_client.py --url ws://<파이1 주소>:8765`
+3. 파이2에서 판단을 켭니다: [C. 파이2의 판단 연결하기](#c-파이2의-판단-연결하기-미검증)
 4. 같은 공유기에 연결된 PC에서 `http://<파이1 주소>:8080/`을 열고 토큰을 넣습니다. 파이1 주소는 `hostname -I`로 확인합니다.
 
 토큰과 주소는 저장소, PR, 댓글에 쓰지 않습니다. 파이1에서 연결을 한 번에 점검하려면 [tools/README.md](../tools/README.md)의 `check_link.sh`를 씁니다.
+
+### C. 파이2의 판단 연결하기 (미검증)
+
+**판단이 서버에 접속합니다.** 서버는 기다리기만 하므로 파이2에 서버(파이1)의 주소를 알려 줍니다. 로봇 주소는 필요 없습니다.
+
+1. **파이1:** 서버를 B처럼 `--judge-host 0.0.0.0 --judge-version B-0.1`을 붙여 켭니다. 서버 창에 `판단 접속 대기: 포트 8765, 규약 B-0.1`이 나옵니다.
+2. **파이2:** 프로그램을 받습니다(처음 한 번만).
+
+   ```bash
+   sudo apt update && sudo apt install -y git python3-venv
+   git clone -b dev https://github.com/kcci-1208/kcci_ROS.git
+   cd kcci_ROS && python3 -m venv .venv && . .venv/bin/activate
+   pip install -r hub/requirements.txt
+   ```
+3. **파이2:** 판단을 켭니다. 주소는 파이1에서 `hostname -I`로 확인합니다.
+
+   ```bash
+   cd ~/kcci_ROS && . .venv/bin/activate && cd hub
+   python3 judge_client.py --url ws://<파이1 주소>:8765
+   ```
+4. **확인:** 아래가 모두 맞으면 연결된 것입니다.
+
+   | 보는 곳 | 정상 |
+   |---|---|
+   | 파이2의 판단 창 | `enable False (접속 동기화)` |
+   | 파이1의 서버 창 | `판단 연결` |
+   | 관제 화면 | 서버 ↔ 판단 `정상`, 상태 `대기`. 전방 거리는 로봇도 연결되어야 나옴 |
+
+끊기면 판단이 1초마다 다시 접속하므로 서버와 판단은 어느 쪽을 먼저 켜도 됩니다. 단, **규약 버전이 달라서 끊기면 판단 프로그램이 꺼집니다.** 버전을 맞춘 뒤 3번을 다시 실행합니다. 판단은 한 번에 하나만 접속할 수 있습니다.
 
 ## 4. 화면 보는 법
 
@@ -158,7 +187,9 @@ $env:PYTHONUTF8="1"
 | "토큰이 맞지 않습니다" | 서버를 켤 때 나온 토큰인지 확인. 서버를 다시 켜며 새로 만들었으면 새 토큰을 넣음 |
 | 서버가 "환경 변수 STELLA_WEB_TOKEN이(가) 없습니다"라며 꺼짐 | 토큰을 만들거나, 이 PC에서 시험할 때만 `--no-auth`를 붙임 |
 | `address already in use` 또는 포트 오류 | 같은 프로그램이 이미 켜져 있는지 확인. 아니면 `--port`로 다른 번호를 씀 |
-| 서버 ↔ 판단이 계속 `없음` | 서버 창에 "규약 버전이 다름"이 있으면 `--judge-version`을 판단에 맞춤. 없으면 판단의 `--url` 확인 |
+| 판단 창에 "규약 버전이 다름"이 나오고 꺼짐 | 서버의 `--judge-version`을 판단 버전에 맞추고 판단을 다시 켬 |
+| 판단 창에 `연결 끝 (error: …)`이 반복됨 | 서버가 켜져 있는지, `--judge-host 0.0.0.0`으로 켰는지, `--url`의 주소와 포트가 맞는지 확인. 파이1에서 `sudo ufw status`가 active면 `sudo ufw allow 8765/tcp` |
+| 서버 창에 "판단이 이미 접속해 있어"가 나옴 | 다른 곳에 켜 둔 판단 프로그램을 끔 |
 | 판단이 계속 `link_lost`로 멈춤 | 파이1과 파이2의 시계가 다름. 양쪽에서 `timedatectl` 확인 |
 | `pip install`이 cp949 오류 (Windows) | `$env:PYTHONUTF8="1"`을 먼저 실행 |
 

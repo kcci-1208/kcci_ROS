@@ -4,7 +4,7 @@
 - RobotLink의 최신 값을 모아 0.1초마다 `sensor`로 보낸다.
 - 판단의 `cmd`를 0.1초마다 로봇 `/cmd_vel_auto`로 보낸다. 값이 바뀌면 기다리지 않고 바로 보낸다 [제안].
 - 자동 모드가 꺼져 있거나, 판단이 끊겼거나, `cmd`가 0.5초 동안 없으면 로봇에 0을 보낸다.
-- web 2.3: 브라우저 요청이 2초 동안 없거나, 로봇이 끊겼거나, 비상정지 중이면 자동 모드를 끈다.
+- web 2.3: 브라우저 요청이 2초 동안 없거나, 로봇·안전 상태가 끊겼거나, 비상정지 중이면 자동 모드를 끈다.
   꺼진 뒤에는 조건이 풀려도 저절로 켜지지 않는다.
 
 영상 `frame`은 pi-hub 4.9에서 만든다.
@@ -92,6 +92,7 @@ class Relay:
     _cmd_t: float = -math.inf
     _state_t: float = -math.inf
     _browser_t: float = -math.inf
+    estop_hold: bool = False    # 화면에서 비상정지를 눌렀고 아직 해제를 확인하지 못함
     _tell_off: bool = False     # 서버가 자동 모드를 껐지만 아직 판단에 알리지 않음
     _seq: int = 0
     _wake: asyncio.Event = field(default_factory=asyncio.Event)
@@ -133,7 +134,8 @@ class Relay:
         if self.link.link_state() != "ok":
             return "robot_lost"
         mode = self.link.safety() if self.link.fresh("/safety_state") else None
-        if mode == "estop":
+        # 로봇의 새 상태는 최대 0.1초 늦게 온다. 그 사이에 시작되지 않게 누른 사실도 함께 본다 [제안]
+        if self.estop_hold or mode == "estop":
             return "estop"
         if mode not in SAFETY_STARTABLE:
             return "safety_unknown"     # [제안] 비상정지 중인지 알 수 없으면 켜지 않는다
@@ -184,6 +186,8 @@ class Relay:
             return f"판단 cmd가 {CMD_TIMEOUT}초 동안 없음"
         if self.link.link_state() != "ok":
             return "로봇 끊김"          # [제안] 라이다가 0.5초 끊긴 경우 포함
+        if not self.link.fresh("/safety_state"):
+            return "안전 상태 끊김"     # [제안] 안전 노드가 죽었다 살아나도 저절로 다시 출발하지 않게 한다
         if self.link.safety() == "estop":
             return "비상정지"           # [제안] 화면이 아닌 곳에서 발동한 경우 포함
         if time.monotonic() - self._browser_t > self.browser_timeout_s:

@@ -213,7 +213,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8080/api/auto -Headers @{Authori
 curl -X POST -H "Authorization: Bearer <토큰>" -H "Content-Type: application/json" -d '{"enable":true}' http://127.0.0.1:8080/api/auto
 ```
 
-**관제 화면을 열어 둔 채 실행합니다.** 화면이 2초 동안 서버에 묻지 않으면 자동 모드가 꺼집니다. 다른 PC가 화면을 열어 두었으면 꺼지지 않습니다 `[미정]`. 한 번 꺼진 자동 모드는 저절로 켜지지 않습니다.
+**관제 화면을 열어 둔 채 실행합니다.** 화면이 2초 동안 서버에 묻지 않으면 자동 모드가 꺼집니다. 다른 PC가 화면을 열어 두었으면 꺼지지 않습니다 `[미정]`. 로봇이나 판단이 끊기거나 로봇의 안전 상태가 1초 동안 오지 않아도 꺼집니다. 한 번 꺼진 자동 모드는 저절로 켜지지 않습니다.
 
 켤 수 없으면 `409`와 이유가 나옵니다.
 
@@ -221,7 +221,7 @@ curl -X POST -H "Authorization: Bearer <토큰>" -H "Content-Type: application/j
 |---|---|
 | `robot_lost` | 로봇이 끊김 |
 | `judge_lost` | 판단이 끊김 |
-| `estop` | 비상정지 중. 먼저 해제 |
+| `estop` | 비상정지를 눌렀고 아직 해제가 확인되지 않음. 먼저 해제 |
 | `safety_unknown` | 로봇의 안전 상태를 모름. 안전 노드 확인 |
 | `stopped` | 켜는 사이에 정지가 들어옴. 다시 시작 |
 

@@ -446,6 +446,36 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.status, 503)
             await self.until(lambda: not self.moving())
 
+    async def test_start_right_after_estop_is_refused(self):
+        """로봇이 확인했지만 새 `/safety_state`가 아직 오지 않은 사이의 시작."""
+        async with FakeJudge(self.url):
+            await self.ready()
+            self.robot.build = lambda topic, build=self.robot.build: (
+                {"data": '{"mode":"ok"}'} if topic == "/safety_state" else build(topic))
+            await self.until(lambda: self.link.safety() == "ok")
+            await self.client.post("/api/estop", json={"engage": True})
+            self.assertEqual(self.link.safety(), "ok")
+            self.assertEqual(await self.auto(True), (409, {"error": "estop"}))
+            await self.client.post("/api/estop", json={"engage": False})
+            self.assertEqual((await self.auto(True))[0], 200)
+
+    async def test_safety_state_loss_turns_auto_off(self):
+        """안전 노드만 죽은 경우. 다시 살아나도 저절로 출발하지 않는다."""
+        async with FakeJudge(self.url) as j:
+            await self.ready()
+            await self.auto(True)
+            await self.until(self.moving)
+            on_text, t0 = self.link._on_text, time.monotonic()
+            self.link._on_text = lambda data: None if "/safety_state" in data[:60] else on_text(data)
+            await self.until(lambda: not self.relay.auto, 1.5)
+            self.assertGreater(time.monotonic() - t0, 0.8)
+            await self.until(lambda: not self.moving() and self.enables(j)[-1] is False)
+            self.assertEqual(await self.auto(True), (409, {"error": "safety_unknown"}))
+            self.link._on_text = on_text
+            await self.ready()
+            await asyncio.sleep(0.3)
+            self.assertFalse(self.relay.auto or self.moving())
+
     async def test_estop_from_elsewhere_turns_auto_off(self):
         """화면을 거치지 않고 로봇에서 비상정지가 걸린 경우."""
         async with FakeJudge(self.url) as j:

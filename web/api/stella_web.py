@@ -153,6 +153,7 @@ async def post_estop(request: web.Request) -> web.Response:
     link = request.app[LINK_KEY]
     relay = request.app.get(RELAY_KEY)
     if engage and relay:
+        relay.estop_hold = True         # 로봇이 답하지 않아도 유지한다. 해제가 확인되면 푼다
         relay.auto_off("비상정지 요청")
     try:
         values = await link.call_service(ESTOP_SERVICE, {"data": engage},
@@ -163,6 +164,8 @@ async def post_estop(request: web.Request) -> web.Response:
     if not values.get("success"):
         log.error("비상정지 %s 실패: %s", "발동" if engage else "해제", values.get("message"))
         return error(503, "estop_not_confirmed")
+    if relay:
+        relay.estop_hold = engage
     log.warning("비상정지 %s (로봇 확인: %s)", "발동" if engage else "해제", values.get("message"))
     return web.json_response({"engaged": engage})
 

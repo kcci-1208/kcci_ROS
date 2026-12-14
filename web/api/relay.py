@@ -26,7 +26,6 @@ log = logging.getLogger("relay")
 
 PERIOD = 0.1            # 규약 A·B: sensor·cmd 주기
 CMD_TIMEOUT = 0.5       # 규약 B-6: cmd가 이만큼 없으면 로봇에 0, 자동 모드 끔
-SCAN_TIMEOUT = 0.5      # 규약 A-5: /scan이 이만큼 없으면 robot_ok=false
 HELLO_TIMEOUT = 2.0     # [제안] 접속 뒤 hello를 기다리는 시간
 SEND_TIMEOUT = 0.5      # [제안] 판단이 이만큼 받지 못하면 연결을 끊는다
 HEARTBEAT = 1.0         # [제안] 전원이 꺼진 판단이 자리를 차지하지 않게 WebSocket ping으로 확인
@@ -195,11 +194,9 @@ class Relay:
 
     def sensor(self) -> dict:
         """규약 B `sensor` 본문."""
-        scan = self.link.latest["/scan"]
-        robot_ok = (self.link.connected and scan.t is not None
-                    and time.monotonic() - scan.t <= SCAN_TIMEOUT)
-        return {"type": "sensor", "scan": scan_to_b(scan.msg), "odom": self.link.odom(),
-                "safety": self.link.safety(), "robot_ok": robot_ok}
+        return {"type": "sensor", "scan": scan_to_b(self.link.latest["/scan"].msg),
+                "odom": self.link.odom(), "safety": self.link.safety(),
+                "robot_ok": self.link.link_state() == "ok"}     # 규약 A-5와 같은 기준
 
     async def _sensor_loop(self, ws: web.WebSocketResponse) -> None:
         due = time.monotonic()

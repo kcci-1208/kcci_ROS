@@ -40,8 +40,8 @@ function text(name, value) {
 
 /** status가 null이면 모든 값을 지운다. 예전 값을 지금 값으로 오해하지 않게 하기 위해서다. */
 function render(status) {
-  // 서버는 로봇이 끊겨도 마지막 odom을 보낸다
-  if (status && status.links?.pi1_robot !== "ok") status = { ...status, odom: null };
+  // 서버는 /odom이 끊겨도 마지막 odom을 보낸다
+  if (status && status.sensors?.odom !== "ok") status = { ...status, odom: null };
   for (const el of fields) {
     const name = el.dataset.field;
     el.textContent = text(name, name.split(".").reduce((o, k) => o?.[k], status));

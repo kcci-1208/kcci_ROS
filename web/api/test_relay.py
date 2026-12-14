@@ -249,6 +249,20 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             await self.until(lambda: not j.of("sensor")[-1]["robot_ok"])
 
     # ---- 접속 ----
+    async def test_links_recover_after_restart(self):
+        """pi-hub 4.4: 판단과 로봇을 각각 껐다 켜면 상태가 lost가 됐다가 ok로 돌아온다."""
+        for _ in range(2):
+            async with FakeJudge(self.url):
+                await self.until(lambda: self.relay.link_state() == "ok")
+            await self.until(lambda: self.relay.link_state() == "lost")
+        port = self.server.sockets[0].getsockname()[1]
+        self.server.close()
+        await self.server.wait_closed()
+        self.stepper.cancel()
+        await self.until(lambda: self.link.link_state() == "lost")
+        self.server, self.robot, self.stepper = await mr.start(mr.Config(port=port), mr.Recorder(echo=False))
+        await self.until(lambda: self.link.link_state() == "ok")
+
     async def test_version_mismatch_is_closed(self):
         async with FakeJudge(self.url, version="B-0.1") as j:
             await self.until(lambda: j.ws.closed)

@@ -24,6 +24,8 @@ TOPICS = {
     "/odom": "nav_msgs/Odometry",
     "/safety_state": "std_msgs/String",
 }
+# 규약 A: 10 Hz로 줄여 구독한다. 실측 /odom은 180~200 Hz라 줄이지 않으면 로봇 CPU·Wi-Fi 부하가 크다 (docs/baseline.md §1)
+THROTTLE_MS = 100
 
 
 class RobotUnavailable(Exception):
@@ -74,7 +76,8 @@ class RobotLink:
                     self.connected = self.ever_connected = True
                     log.info("로봇 연결: %s", self.url)
                     for topic, typ in TOPICS.items():
-                        await ws.send_str(json.dumps({"op": "subscribe", "topic": topic, "type": typ}))
+                        await ws.send_str(json.dumps({"op": "subscribe", "topic": topic, "type": typ,
+                                                      "throttle_rate": THROTTLE_MS}))
                     async for m in ws:
                         if m.type == aiohttp.WSMsgType.TEXT:
                             self._on_text(m.data)

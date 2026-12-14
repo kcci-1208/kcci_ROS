@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import sys
 import time
@@ -37,8 +38,8 @@ class StatusTest(unittest.IsolatedAsyncioTestCase):
         await self.stop_mock()
 
     # ---- 도움 함수 ----
-    async def start_mock(self, port: int = 0):
-        cfg = mr.Config(port=port)
+    async def start_mock(self, port: int = 0, rate_hz: float = 10.0):
+        cfg = mr.Config(port=port, rate_hz=rate_hz)
         server, robot, stepper = await mr.start(cfg, mr.Recorder(echo=False))
         self.mock = (server, stepper)
         self.robot = robot
@@ -108,6 +109,23 @@ class StatusTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s["safety"], "unknown")
         await self.start_mock(port)
         await self.wait_for(lambda s: s["links"]["pi1_robot"] == "ok")
+
+    async def test_fast_topics_are_throttled(self):
+        """로봇이 100 Hz로 발행해도 규약 A의 10 Hz로 줄여 받는다 (실제 /odom은 180~200 Hz)."""
+        await self.stop_mock()
+        await self.start_mock(rate_hz=100.0)
+        await self.open_web(f"ws://127.0.0.1:{self.port}")
+        await self.wait_for(lambda s: s["sensors"]["odom"] == "ok")
+        counts = dict.fromkeys(self.link.latest, 0)
+        on_text = self.link._on_text
+
+        def counting(data):
+            counts[json.loads(data)["topic"]] += 1
+            on_text(data)
+        self.link._on_text = counting
+        await asyncio.sleep(1.0)
+        for topic, n in counts.items():
+            self.assertTrue(5 <= n <= 12, f"{topic}: 1초에 {n}개")
 
     async def test_unknown_path_404(self):
         await self.open_web(f"ws://127.0.0.1:{self.port}")

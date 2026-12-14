@@ -24,10 +24,11 @@
 
   <main id="panel" hidden>
     <section class="controls" aria-label="조작">
-      <button id="estop" class="estop" type="button" disabled>비상정지</button>
-      <button id="auto-start" type="button" disabled>자동 시작</button>
-      <button id="auto-stop" type="button" disabled>자동 정지</button>
-      <p>버튼은 준비 중이라 아직 동작하지 않습니다.</p>
+      <button id="estop" class="estop" type="button">비상정지</button>
+      <button id="auto-start" type="button">자동 시작</button>
+      <button id="auto-stop" type="button">자동 정지</button>
+      <button id="estop-release" class="release" type="button">비상정지 해제</button>
+      <p id="result" role="alert"></p>
     </section>
 
     <section>

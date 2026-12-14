@@ -15,6 +15,7 @@ STELLA N2(ODROID-C4, Ubuntu MATE 20.04 + ROS2 Foxy)가 복도에서 장애물·�
 | [docs/schedule.md](docs/schedule.md) | 날짜 × 영역별 할 일과 예상 시간 |
 | [docs/architecture.md](docs/architecture.md) | 시스템 구성 (장치 4개, 규약 3개), 네트워크, 안전 계층 |
 | [docs/interfaces.md](docs/interfaces.md) | 규약 A·B·C: 장치 사이 메시지와 웹 API |
+| [docs/web-guide.md](docs/web-guide.md) | 웹 서버 사용설명서: 켜는 법, 화면 보는 법, 시험 시나리오 |
 | [docs/team.md](docs/team.md) | 팀 운영: 영역 할당, 브랜치, PR, Slack |
 | [docs/proposal.md](docs/proposal.md) | 제출용 기획서(양식, 12/03) |
 | [openspec/project.md](openspec/project.md) | 프로젝트 맥락과 구조 결정 |

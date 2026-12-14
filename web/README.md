@@ -6,6 +6,7 @@
 - 예정: 중계기(로봇 rosbridge 접속 ↔ 판단에 `sensor`·`frame` 전달, `cmd` 수신, 구간별 끊김 감지·재연결), `api/` (`stella_web`: 웹 API·토큰 인증·브라우저 끊김 판정), `ui/` (상태·구간별 연결·자동 시작·정지·비상정지 화면; 수동 조종은 범위 밖)
 - 관련 change: `add-web-remote-control`, `add-pi-hub`(중계기·재연결)
 - 인터페이스: [docs/interfaces.md](../docs/interfaces.md) 규약 A(로봇), B(판단), C(브라우저)
+- 사용설명서: [docs/web-guide.md](../docs/web-guide.md) (켜는 법, 화면 보는 법, 시험 시나리오)
 - 담당: HSJ (서버 영역)
 
 ## ui/ (관제 화면, web 1.3 골격)

@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import math
 import re
@@ -26,6 +28,32 @@ from stella_web import create_app  # noqa: E402
 STALE = 0.3
 TOKEN = "test-token"  # 시험용 값
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+async def stuck_robot(handshake: bool):
+    """갑자기 전원이 꺼진 로봇 흉내. TCP는 받지만 답(ping 포함)이 없다.
+
+    handshake=True면 WebSocket 접속까지는 받아 준다. (서버, 접속 시각 목록)을 돌려준다.
+    """
+    times = []
+
+    async def on_client(reader, writer):
+        times.append(time.monotonic())
+        try:
+            head = (await reader.readuntil(b"\r\n\r\n")).decode()
+            if handshake:
+                key = re.search(r"Sec-WebSocket-Key: (\S+)", head, re.I).group(1)
+                accept = base64.b64encode(hashlib.sha1(
+                    (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                writer.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                              f"Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").encode())
+            while await reader.read(4096):
+                pass
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+    return await asyncio.start_server(on_client, "127.0.0.1", 0), times
 
 
 class StatusTest(unittest.IsolatedAsyncioTestCase):
@@ -110,6 +138,47 @@ class StatusTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s["sensors"]["scan"], "lost")
         self.assertEqual(s["safety"], "unknown")
         await self.start_mock(port)
+        await self.wait_for(lambda s: s["links"]["pi1_robot"] == "ok")
+
+    # ---- pi-hub 4.4 끊김 감지·재연결 ----
+    async def check_stuck_robot(self, handshake: bool, min_gap: float, max_gap: float):
+        await self.stop_mock()
+        srv, times = await stuck_robot(handshake)
+        try:
+            link = RobotLink(url=f"ws://127.0.0.1:{srv.sockets[0].getsockname()[1]}", retry_s=0.4,
+                             connect_timeout_s=0.4, heartbeat_s=0.4)
+            await link.start()
+            await asyncio.sleep(2.5)
+            await asyncio.wait_for(link.stop(), 1.0)
+            gaps = [b - a for a, b in zip(times, times[1:])]
+            self.assertGreaterEqual(len(gaps), 2, times)
+            for g in gaps:
+                self.assertTrue(min_gap <= g <= max_gap, gaps)
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    async def test_reconnects_when_robot_goes_silent(self):
+        """접속한 뒤 로봇 전원이 꺼진 경우: ping에 답이 없으면(0.4+0.2초) 끊고 다시 접속한다."""
+        await self.check_stuck_robot(handshake=True, min_gap=0.5, max_gap=0.9)
+
+    async def test_connect_attempts_do_not_pile_up(self):
+        """접속 요청에 답이 없어도 정한 간격(0.4초)마다 시도한다."""
+        await self.check_stuck_robot(handshake=False, min_gap=0.3, max_gap=0.6)
+
+    async def test_lidar_only_loss(self):
+        """라이다만 끊기면 로봇 구간은 lost, 안전 상태와 odom은 계속 보인다."""
+        await self.open_web(f"ws://127.0.0.1:{self.port}")
+        await self.wait_for(lambda s: s["links"]["pi1_robot"] == "ok" and s["sensors"]["odom"] == "ok")
+        self.robot.on_estop(True)
+        on_text = self.link._on_text
+        self.link._on_text = lambda d: None if '"/scan"' in d else on_text(d)
+        t = time.monotonic()
+        s = await self.wait_for(lambda s: s["links"]["pi1_robot"] == "lost")
+        self.assertTrue(0.3 <= time.monotonic() - t <= 0.8)
+        self.assertEqual(s["sensors"], {"scan": "lost", "odom": "ok", "camera": "none"})
+        self.assertEqual(s["safety"], "estop")
+        self.link._on_text = on_text
         await self.wait_for(lambda s: s["links"]["pi1_robot"] == "ok")
 
     async def test_fast_topics_are_throttled(self):

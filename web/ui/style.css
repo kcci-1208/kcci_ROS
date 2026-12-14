@@ -77,10 +77,18 @@ button:disabled { opacity: 0.5; }
 }
 
 .controls button { min-height: 56px; font-size: 18px; }
-.controls p { margin: 0; color: var(--muted); }
+.controls .release { margin-left: auto; min-height: 40px; font-size: 16px; }
+.controls p { flex-basis: 100%; margin: 0; min-height: 1.5em; color: var(--muted); }
+.controls p.good { color: light-dark(#1b5e20, #a5d6a7); }
+.controls p.bad { color: light-dark(#b71c1c, #ff8a80); font-weight: 700; }
 .controls .estop { min-width: 180px; border-color: var(--stop); background: var(--stop); color: #fff; font-weight: 700; }
+
+.controls #blocked { min-height: 0; color: light-dark(#b71c1c, #ff8a80); }
+.controls #blocked:empty { display: none; }
+.stopped { grid-column: 1 / -1; border: 2px solid var(--stop); font-size: 18px; font-weight: 700; }
 
 dl { margin: 0; }
 dl div { display: flex; justify-content: space-between; gap: 16px; padding: 6px 0; border-top: 1px solid var(--line); }
 dt { color: var(--muted); }
 dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+dd.lost { padding: 0 8px; border-radius: 4px; background: var(--stop); color: #fff; font-weight: 700; }

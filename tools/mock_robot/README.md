@@ -7,7 +7,7 @@
 
 | 방향 | 이름 | 타입 | 동작 |
 |---|---|---|---|
-| 가짜 로봇 → 서버 | `/scan` | `sensor_msgs/LaserScan` | 구독하면 10 Hz 발행 (`throttle_rate` 반영) |
+| 가짜 로봇 → 서버 | `/scan` | `sensor_msgs/LaserScan` | 구독하면 7.6 Hz 발행 (로봇 실측, `throttle_rate` 반영) |
 | 가짜 로봇 → 서버 | `/odom` | `nav_msgs/Odometry` | 구독하면 10 Hz 발행 |
 | 가짜 로봇 → 서버 | `/safety_state` | `std_msgs/String` (JSON) | 구독하면 10 Hz 발행, `{"mode","v","w","last_cmd_age"}` |
 | 서버 → 가짜 로봇 | `/cmd_vel_auto` | `geometry_msgs/Twist` | 받은 값과 제한 적용 값을 기록 |
@@ -34,7 +34,7 @@ Windows에서 `pip install -r requirements.txt`가 `cp949` 오류로 실패하�
 python -m unittest discover -s tools/mock_robot -v
 ```
 
-구독 3종 10 Hz, 가상 복도 `/scan`, `/cmd_vel_auto` 기록·속도 제한, `/estop` 응답, 잘못된 토픽·서비스 오류, (시뮬레이션) mode 변화·비상정지 중 명령 무시·odom 이동을 확인합니다. 시뮬레이션을 끈 경우(`--no-sim`)도 함께 시험합니다.
+구독 3종의 주기, `/scan` 끊김 흉내, 가상 복도 `/scan`, `/cmd_vel_auto` 기록·속도 제한, `/estop` 응답, 잘못된 토픽·서비스 오류, (시뮬레이션) mode 변화·비상정지 중 명령 무시·odom 이동을 확인합니다. 시뮬레이션을 끈 경우(`--no-sim`)도 함께 시험합니다.
 
 ## [제안] 시뮬레이션 (기본 켜짐)
 
@@ -49,7 +49,9 @@ python -m unittest discover -s tools/mock_robot -v
 | 옵션 | 기본값 | 상태 |
 |---|---|---|
 | `--port` | 9090 | [제안] rosbridge 기본 포트. 실제 포트는 규약 A `[결정 필요]` |
-| `--rate` | 10 Hz | 규약 A 초안 |
+| `--rate` | 10 Hz | 규약 A 초안 (`/odom`·`/safety_state`) |
+| `--scan-rate` | 7.6 Hz | 12/12 로봇 실측([baseline.md](../../docs/baseline.md) §1) |
+| `--scan-gap` | 없음 | `주기:길이`(초). `60:7`이면 60초마다 `/scan`이 7초 끊김. 실측은 몇 분에 한 번 약 7초 |
 | `--cmd-timeout` | 0.5 s | 원본 (`stella_safety` `timeout_s`) |
 | `--max-linear` | 0.2 m/s | [미정] 제안값 |
 | `--max-angular` | 1.5 rad/s | 원본 |

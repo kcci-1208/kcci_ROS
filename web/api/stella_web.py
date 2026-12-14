@@ -6,8 +6,9 @@
 - web 2.2 토큰 인증: `/api/` 요청은 `Authorization: Bearer <토큰>`이 맞아야 하고, 아니면 `401`.
   토큰은 환경 변수 `STELLA_WEB_TOKEN` [제안]에서만 읽는다.
 - web 2.5 `POST /api/estop`: 판단을 거치지 않고 로봇 `/estop`을 바로 호출. 응답 없으면 `503`.
+- web 2.3 `POST /api/auto`: 중계기의 자동 모드를 켜고 끈다. 켤 수 없는 상태면 `409`.
+  `GET /api/status`가 2초 동안 없으면 중계기가 자동 모드를 끈다.
 - pi-hub 4.7 중계기(Relay)를 같은 프로그램에서 함께 실행한다.
-`POST /api/auto`(2.3)는 다음 작업이다.
 
 실행 (저장소 루트에서, 가짜 로봇을 먼저 띄운 뒤):
     STELLA_WEB_TOKEN=<토큰> python web/api/stella_web.py --robot-url ws://127.0.0.1:9090
@@ -72,7 +73,7 @@ def build_status(link: RobotLink, relay: Optional[Relay] = None) -> dict:
         # [제안] 안전 상태가 안 오면 마지막 값 대신 "unknown". 값 목록은 규약 A(safety 1.1)에서 확정
         "safety": (link.safety() or "unknown") if safety_ok else "unknown",
         "links": {
-            # 이 요청이 들어왔다는 것 자체가 PC↔서버 연결. 끊김 판정은 web 2.3
+            # 이 요청이 들어왔다는 것 자체가 PC↔서버 연결. 끊김은 중계기가 판정해 자동 모드를 끈다
             "pc_pi1": "ok",
             "pi1_robot": link.link_state(),
             "pi1_pi2": relay.link_state() if relay else "none",
@@ -99,7 +100,43 @@ async def ui_headers(request: web.Request, response: web.StreamResponse) -> None
 
 
 async def get_status(request: web.Request) -> web.Response:
-    return web.json_response(build_status(request.app[LINK_KEY], request.app.get(RELAY_KEY)))
+    relay = request.app.get(RELAY_KEY)
+    if relay:
+        relay.browser_seen()
+    return web.json_response(build_status(request.app[LINK_KEY], relay))
+
+
+async def read_flag(request: web.Request, key: str) -> Optional[bool]:
+    """요청 본문 `{"<key>": true|false}`의 값. 형식이 틀리면 None."""
+    try:
+        body = await request.json()
+    except ValueError:
+        return None
+    value = body.get(key) if isinstance(body, dict) else None
+    return value if isinstance(value, bool) else None
+
+
+async def post_auto(request: web.Request) -> web.Response:
+    """규약 C `POST /api/auto` (web 2.3). 요청 {"enable": true|false} → 응답 {"enabled": true|false}.
+
+    로봇·판단이 끊겼거나 비상정지 중이면 409. 끄기는 판단이 끊겨 있어도 성공한다.
+    [제안] 409 본문은 {"error": "robot_lost"|"judge_lost"|"estop"|"safety_unknown"|"stopped"}.
+    """
+    enable = await read_flag(request, "enable")
+    if enable is None:
+        return error(400, "bad_request")
+    relay = request.app.get(RELAY_KEY)
+    if not enable:
+        if relay:
+            await relay.set_auto(False)
+        return web.json_response({"enabled": False})
+    reason = relay.start_block() if relay else "judge_lost"
+    if reason is None and not (await relay.set_auto(True) and relay.auto):
+        reason = relay.start_block() or "stopped"       # 켜는 사이에 끊겼거나 정지가 들어옴
+    if reason:
+        log.warning("자동 시작 거절: %s", reason)
+        return error(409, reason)
+    return web.json_response({"enabled": True})
 
 
 async def post_estop(request: web.Request) -> web.Response:
@@ -108,16 +145,16 @@ async def post_estop(request: web.Request) -> web.Response:
     요청 {"engage": true|false} → 응답 {"engaged": true|false}.
     로봇이 연결되어 있지 않거나 시간 안에 응답하지 않으면 503 (규약 C-3).
     [제안] 로봇이 success:false로 답해도 503, 요청 형식이 틀리면 400.
-    [미정] 비상정지 시 자동 모드 끄기는 web 2.3(자동 모드)에서 붙인다.
+    [제안] 발동하면 로봇의 답을 기다리지 않고 자동 모드도 끈다. 해제해도 다시 켜지지 않는다.
     """
-    try:
-        body = await request.json()
-    except ValueError:
-        return error(400, "bad_request")
-    engage = body.get("engage") if isinstance(body, dict) else None
-    if not isinstance(engage, bool):
+    engage = await read_flag(request, "engage")
+    if engage is None:
         return error(400, "bad_request")
     link = request.app[LINK_KEY]
+    relay = request.app.get(RELAY_KEY)
+    if engage and relay:
+        relay.estop_hold = True         # 로봇이 답하지 않아도 유지한다. 해제가 확인되면 푼다
+        relay.auto_off("비상정지 요청")
     try:
         values = await link.call_service(ESTOP_SERVICE, {"data": engage},
                                          request.app[ESTOP_TIMEOUT_KEY])
@@ -127,6 +164,8 @@ async def post_estop(request: web.Request) -> web.Response:
     if not values.get("success"):
         log.error("비상정지 %s 실패: %s", "발동" if engage else "해제", values.get("message"))
         return error(503, "estop_not_confirmed")
+    if relay:
+        relay.estop_hold = engage
     log.warning("비상정지 %s (로봇 확인: %s)", "발동" if engage else "해제", values.get("message"))
     return web.json_response({"engaged": engage})
 
@@ -143,6 +182,7 @@ def create_app(link: RobotLink, token: Optional[str], estop_timeout_s: float = 1
     app.router.add_get("/", get_index)
     app.router.add_static("/ui/", UI_DIR)
     app.router.add_get("/api/status", get_status)
+    app.router.add_post("/api/auto", post_auto)
     app.router.add_post("/api/estop", post_estop)
 
     async def lifecycle(app: web.Application):
@@ -177,6 +217,8 @@ def main() -> None:
     ap.add_argument("--judge-version", default="B-0.2", help="규약 B 버전. 판단과 같아야 한다")
     ap.add_argument("--max-v", type=float, default=0.15,
                     help="[결정 필요] 판단 cmd의 v 상한 m/s. 넘으면 무시한다")
+    ap.add_argument("--browser-timeout", type=float, default=2.0,
+                    help="규약 C: 브라우저 요청이 이 시간(초) 동안 없으면 자동 모드를 끈다")
     ap.add_argument("--no-auth", action="store_true",
                     help="[제안] 토큰 인증 끄기. 이 컴퓨터에서 시험할 때만 쓴다")
     args = ap.parse_args()
@@ -190,7 +232,8 @@ def main() -> None:
         sys.exit(f"환경 변수 {TOKEN_ENV}이(가) 없습니다. 토큰을 설정하거나 시험용이면 --no-auth를 쓰세요.")
     link = RobotLink(url=args.robot_url, stale_s=args.stale)
     relay = Relay(link, host=args.judge_host, port=args.judge_port,
-                  version=args.judge_version, max_v=args.max_v)
+                  version=args.judge_version, max_v=args.max_v,
+                  browser_timeout_s=args.browser_timeout)
     web.run_app(create_app(link, token, args.estop_timeout, relay), host=args.host, port=args.port)
 
 

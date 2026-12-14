@@ -1,5 +1,6 @@
 """stella_web: 서버(파이1) 웹 API (규약 C).
 
+- web 1.3 관제 화면: `/`에서 `web/ui/`의 파일을 보낸다.
 - web 2.1 `GET /api/status`: 로봇 값은 RobotLink(규약 A)에서 읽는다. 판단은 연결 상태(`pi1_pi2`)만
   보내고, 자동 모드 값(2.4)과 카메라는 아직 비어 있다.
 - web 2.2 토큰 인증: `/api/` 요청은 `Authorization: Bearer <토큰>`이 맞아야 하고, 아니면 `401`.
@@ -33,6 +34,7 @@ LINK_KEY = web.AppKey("robot_link", RobotLink)
 RELAY_KEY = web.AppKey("relay", Relay)
 ESTOP_TIMEOUT_KEY = web.AppKey("estop_timeout", float)
 ESTOP_SERVICE = "/estop"  # 규약 A: std_srvs/SetBool
+UI_DIR = Path(__file__).resolve().parents[1] / "ui"
 TOKEN_ENV = "STELLA_WEB_TOKEN"  # [제안] 환경 변수 이름
 
 
@@ -44,7 +46,8 @@ def error(status: int, reason: str) -> web.Response:
 def auth_middleware(token: str):
     """규약 C-1: `/api/` 요청에 `Authorization: Bearer <토큰>` 확인. 없거나 틀리면 401.
 
-    [미정] 화면 파일(HTML)은 브라우저가 처음 열 때 헤더를 붙일 수 없어 `/api/`에만 적용한다 (web 1.3에서 정함).
+    [제안] 화면 파일(`/`, `/ui/`)은 브라우저가 처음 열 때 헤더를 붙일 수 없어 토큰 없이 보낸다.
+    화면 파일에는 비밀 값을 넣지 않는다. 규약 C-1의 "모든 요청"과 달라 팀 확인이 필요하다 [미정].
     """
     expected = token.encode()
 
@@ -79,6 +82,19 @@ def build_status(link: RobotLink, relay: Optional[Relay] = None) -> dict:
             "camera": "none",  # 영상은 pi-hub 4.8·4.9
         },
     }
+
+
+async def get_index(request: web.Request) -> web.FileResponse:
+    return web.FileResponse(UI_DIR / "index.html")
+
+
+async def ui_headers(request: web.Request, response: web.StreamResponse) -> None:
+    """화면 파일 응답 헤더. 다른 사이트의 파일·끼워 넣기를 막고, 고친 화면이 바로 보이게 한다."""
+    if not request.path.startswith("/api/"):
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cache-Control"] = "no-cache"
 
 
 async def get_status(request: web.Request) -> web.Response:
@@ -122,6 +138,9 @@ def create_app(link: RobotLink, token: Optional[str], estop_timeout_s: float = 1
     app[ESTOP_TIMEOUT_KEY] = estop_timeout_s
     if relay:
         app[RELAY_KEY] = relay
+    app.on_response_prepare.append(ui_headers)
+    app.router.add_get("/", get_index)
+    app.router.add_static("/ui/", UI_DIR)
     app.router.add_get("/api/status", get_status)
     app.router.add_post("/api/estop", post_estop)
 

@@ -7,12 +7,14 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import sys
 import time
 import unittest
 from pathlib import Path
 
 from aiohttp.test_utils import TestClient, TestServer
+from yarl import URL
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -205,6 +207,39 @@ class StatusTest(unittest.IsolatedAsyncioTestCase):
         r = await self.estop({"engage": True}, headers={})
         self.assertEqual(r.status, 401)
         self.assertFalse(self.robot.estop)
+
+    # ---- web 1.3 관제 화면 ----
+    async def test_ui_opens_without_token(self):
+        await self.open_web(f"ws://127.0.0.1:{self.port}")
+        for path, kind in (("/", "text/html"), ("/ui/style.css", "text/css"),
+                           ("/ui/app.js", "text/javascript")):
+            r = await self.client.get(path)
+            self.assertEqual(r.status, 200, path)
+            # js 형식 이름은 aiohttp 버전에 따라 application/ 또는 text/javascript
+            self.assertEqual(r.content_type.replace("application/java", "text/java"), kind)
+            self.assertIn("default-src 'self'", r.headers["Content-Security-Policy"])
+            self.assertNotIn(TOKEN, await r.text())
+        self.assertEqual((await self.client.get("/api/status")).status, 401)  # 값은 여전히 토큰 필요
+
+    async def test_ui_serves_only_ui_files(self):
+        await self.open_web(f"ws://127.0.0.1:{self.port}")
+        for path in ("/ui/", "/ui/../api/stella_web.py", "/ui/%2e%2e/api/stella_web.py",
+                     "/ui/..%5Capi%5Cstella_web.py", "/ui/none.js"):
+            r = await self.client.get(URL(path, encoded=True))
+            self.assertIn(r.status, (401, 403, 404), path)  # /api/로 정리된 경로는 401
+
+    async def test_ui_fields_match_status(self):
+        """화면 칸 이름이 실제 `/api/status` 응답에 있는지 확인한다."""
+        await self.open_web(f"ws://127.0.0.1:{self.port}")
+        s = await self.wait_for(lambda s: s["odom"])
+        page = await (await self.client.get("/")).text()
+        names = re.findall(r'data-field="([^"]+)"', page)
+        self.assertEqual(len(names), 17)
+        for name in names:
+            value = s
+            for key in name.split("."):
+                self.assertIn(key, value, name)
+                value = value[key]
 
     async def test_no_auth_mode(self):
         link = RobotLink(url=f"ws://127.0.0.1:{self.port}", retry_s=0.1, stale_s=STALE)

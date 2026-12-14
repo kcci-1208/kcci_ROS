@@ -1,0 +1,291 @@
+"""pi-hub 4.7 시험: 가짜 로봇(tools/mock_robot)과 가짜 판단(이 파일)을 중계기에 붙여 확인한다.
+
+실행 (저장소 루트에서): python -m unittest discover -s web/api -v
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import sys
+import time
+import unittest
+from pathlib import Path
+
+import aiohttp
+from aiohttp.test_utils import TestClient, TestServer
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parents[1] / "tools" / "mock_robot"))
+import mock_robot as mr  # noqa: E402
+from relay import Relay, scan_to_b  # noqa: E402
+from robot_link import RobotLink  # noqa: E402
+from stella_web import create_app  # noqa: E402
+
+
+class FakeJudge:
+    """규약 B로 접속하는 시험용 판단. 0.1초마다 cmd를 보내고 받은 메시지를 모은다."""
+
+    def __init__(self, url: str, version: str = "B-0.2"):
+        self.url, self.version = url, version
+        self.v, self.w = 0.1, 0.0
+        self.sending = True
+        self.got = []       # (받은 시각, 메시지)
+        self.seq = 0
+        self.close_code = None
+
+    async def __aenter__(self):
+        self.session = aiohttp.ClientSession()
+        self.ws = await self.session.ws_connect(self.url)
+        await self.ws.send_str(json.dumps({"type": "hello", "seq": 0, "t": time.time(),
+                                           "role": "judge", "version": self.version}))
+        self.tasks = [asyncio.create_task(self._rx()), asyncio.create_task(self._tx())]
+        return self
+
+    async def __aexit__(self, *_):
+        for t in self.tasks:
+            t.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+        await self.session.close()
+
+    async def send(self, body: dict):
+        self.seq += 1
+        await self.ws.send_str(json.dumps({"seq": self.seq, "t": time.time(), **body}))
+
+    async def _rx(self):
+        async for m in self.ws:
+            self.got.append((time.monotonic(), json.loads(m.data)))
+        self.close_code = self.ws.close_code
+
+    async def _tx(self):
+        while not self.ws.closed:
+            if self.sending:
+                await self.send({"type": "cmd", "v": self.v, "w": self.w})
+            await asyncio.sleep(0.1)
+
+    def of(self, kind):
+        return [m for _, m in self.got if m["type"] == kind]
+
+
+class RelayTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # unittest가 켜는 디버그 모드는 루프를 수십 ms씩 늦춰 주기를 잴 수 없다
+        asyncio.get_running_loop().set_debug(False)
+        self.server, self.robot, self.stepper = await mr.start(mr.Config(port=0), mr.Recorder(echo=False))
+        self.cmds = []      # 로봇이 받은 (시각, v, w)
+        on_cmd = self.robot.on_cmd
+
+        def record(msg):
+            self.cmds.append((time.monotonic(), msg["linear"]["x"], msg["angular"]["z"]))
+            on_cmd(msg)
+        self.robot.on_cmd = record
+        port = self.server.sockets[0].getsockname()[1]
+        self.link = RobotLink(url=f"ws://127.0.0.1:{port}", retry_s=0.1)
+        self.relay = Relay(self.link, port=0)
+        self.client = TestClient(TestServer(create_app(self.link, None, relay=self.relay)))
+        await self.client.start_server()
+        self.url = f"ws://127.0.0.1:{self.relay.port}/"
+        await self.until(lambda: self.link.fresh("/scan") and self.cmds)
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        self.server.close()
+        await self.server.wait_closed()
+        self.stepper.cancel()
+
+    async def until(self, pred, timeout=3.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if pred():
+                return
+            await asyncio.sleep(0.01)
+        self.fail("기다린 상태가 오지 않음")
+
+    async def drive(self, judge):
+        """자동 모드를 켜고 로봇이 판단의 속도를 받을 때까지 기다린다."""
+        await self.until(lambda: self.relay.link_state() == "ok")
+        self.assertTrue(await self.relay.set_auto(True))
+        await self.until(lambda: self.cmds[-1][1] == judge.v)
+
+    def moving(self):
+        return self.cmds[-1][1:] != (0.0, 0.0)
+
+    # ---- 완료 기준 ----
+    async def test_sensor_every_100ms(self):
+        async with FakeJudge(self.url) as j:
+            await self.until(lambda: j.of("sensor"))
+            n = len(j.of("sensor"))
+            await asyncio.sleep(2.0)
+            count = len(j.of("sensor")) - n
+            self.assertTrue(17 <= count <= 21, f"2초에 {count}개")
+            s = j.of("sensor")[-1]
+            self.assertEqual(set(s), {"type", "seq", "t", "scan", "odom", "safety", "robot_ok"})
+            self.assertEqual(set(s["scan"]), {"angle_min", "angle_step", "ranges"})
+            self.assertEqual(len(s["scan"]["ranges"]), self.robot.cfg.scan_points)
+            self.assertEqual(set(s["odom"]), {"x", "y", "yaw", "v", "w"})
+            self.assertTrue(s["robot_ok"])
+            self.assertLess(abs(time.time() - s["t"]), 0.3)
+            seqs = [m["seq"] for _, m in j.got]
+            self.assertEqual(seqs, list(range(len(seqs))))   # hello 0부터 빠짐·역순 없음
+
+    async def test_cmd_reaches_robot_every_100ms(self):
+        async with FakeJudge(self.url) as j:
+            j.w = -0.5
+            await self.drive(j)
+            n = len(self.cmds)
+            await asyncio.sleep(2.0)
+            got = self.cmds[n:]
+            self.assertTrue(17 <= len(got) <= 22, f"2초에 {len(got)}개")
+            self.assertEqual({c[1:] for c in got}, {(0.1, -0.5)})
+            self.assertGreater(self.robot.x, 0.0)
+
+    async def test_cmd_silence_stops_robot(self):
+        async with FakeJudge(self.url) as j:
+            await self.drive(j)
+            j.sending = False
+            t = time.monotonic()
+            await self.until(lambda: not self.moving())
+            self.assertTrue(0.35 <= self.cmds[-1][0] - t <= 0.7, self.cmds[-1][0] - t)
+            self.assertFalse(self.relay.auto)
+            await self.until(lambda: j.of("enable")[-1]["on"] is False)
+            self.assertEqual(self.relay.link_state(), "lost")
+            # 명령이 다시 와도 자동 모드를 다시 켜기 전에는 움직이지 않는다
+            j.sending = True
+            await asyncio.sleep(0.4)
+            self.assertFalse(self.moving())
+            self.assertEqual(self.relay.link_state(), "ok")
+
+    # ---- 멈춰야 하는 경우 ----
+    async def test_zero_without_judge_and_while_auto_off(self):
+        n = len(self.cmds)
+        await asyncio.sleep(0.5)
+        self.assertGreaterEqual(len(self.cmds) - n, 3)   # 정지 중에도 0을 계속 보냄
+        async with FakeJudge(self.url):
+            await self.until(lambda: self.relay.link_state() == "ok")
+            await asyncio.sleep(0.4)
+        self.assertEqual({c[1:] for c in self.cmds}, {(0.0, 0.0)})
+
+    async def test_judge_disconnect_stops_at_once(self):
+        async with FakeJudge(self.url) as j:
+            await self.drive(j)
+            t = time.monotonic()
+        await self.until(lambda: not self.moving())
+        self.assertLess(self.cmds[-1][0] - t, 0.3)
+        self.assertFalse(self.relay.auto)
+        self.assertEqual(self.relay.link_state(), "lost")
+        # 다시 붙어도 enable은 off로 시작하고 로봇은 서 있다
+        async with FakeJudge(self.url) as j:
+            await self.until(lambda: len(j.of("sensor")) >= 4)
+            self.assertEqual([m["on"] for m in j.of("enable")], [False])
+            self.assertFalse(self.moving())
+
+    async def test_user_stop(self):
+        async with FakeJudge(self.url) as j:
+            await self.drive(j)
+            t = time.monotonic()
+            self.assertTrue(await self.relay.set_auto(False))
+            await self.until(lambda: not self.moving())
+            self.assertLess(self.cmds[-1][0] - t, 0.15)
+            await self.until(lambda: [m["on"] for m in j.of("enable")] == [False, True, False])
+
+    async def test_server_stop_sends_zero(self):
+        async with FakeJudge(self.url) as j:
+            await self.drive(j)
+            await self.relay.stop()
+            await self.until(lambda: not self.moving())
+
+    async def test_bad_cmds_are_ignored_and_time_out(self):
+        async with FakeJudge(self.url) as j:
+            await self.drive(j)
+            for v, w in ((0.5, 0.0), (-0.1, 0.0), (0.1, 2.0), (True, 0.0), ("0.1", 0.0), (math.nan, 0.0)):
+                await j.send({"type": "cmd", "v": v, "w": w})
+            await j.ws.send_str("not json")
+            await j.ws.send_str(json.dumps({"type": "cmd", "v": 0.05, "w": 0.0}))          # seq·t 없음
+            await j.send({"type": "cmd", "v": 0.05, "w": 0.0, "seq": 1})                     # 역순
+            await asyncio.sleep(0.3)
+            self.assertEqual({c[1] for c in self.cmds}, {0.0, 0.1})
+            j.v = 0.5       # 계속 범위 밖이면 명령이 없는 것과 같이 멈춘다
+            await self.until(lambda: not self.moving())
+
+    async def test_stop_works_while_judge_does_not_read(self):
+        """판단 쪽 송신이 막혀도 로봇 명령 루프는 멈추지 않는다."""
+        async with FakeJudge(self.url) as j:
+            await self.drive(j)
+            blocked = asyncio.Event()
+
+            async def stuck(_):
+                await blocked.wait()
+            self.relay._ws.send_str = stuck
+            t = time.monotonic()
+            await self.until(lambda: not self.moving())
+            self.assertLess(self.cmds[-1][0] - t, 0.9)
+            gaps = [b[0] - a[0] for a, b in zip(self.cmds, self.cmds[1:])]
+            self.assertLess(max(gaps), 0.3)
+            self.assertFalse(self.relay.auto)
+
+    async def test_set_auto_needs_judge(self):
+        self.assertFalse(await self.relay.set_auto(True))
+        self.assertFalse(self.relay.auto)
+
+    # ---- 로봇 상태 ----
+    async def test_robot_ok_false_when_scan_stops(self):
+        """라이다만 끊긴 경우 (docs/baseline.md: 약 7초 끊김)."""
+        async with FakeJudge(self.url) as j:
+            await self.until(lambda: j.of("sensor") and j.of("sensor")[-1]["robot_ok"])
+            on_text = self.link._on_text
+            self.link._on_text = lambda d: None if '"/scan"' in d else on_text(d)
+            t = time.monotonic()
+            await self.until(lambda: not j.of("sensor")[-1]["robot_ok"])
+            self.assertTrue(0.3 <= time.monotonic() - t <= 0.8)
+            self.link._on_text = on_text
+            await self.until(lambda: j.of("sensor")[-1]["robot_ok"])
+
+    async def test_robot_ok_false_when_robot_disconnects(self):
+        async with FakeJudge(self.url) as j:
+            await self.until(lambda: j.of("sensor") and j.of("sensor")[-1]["robot_ok"])
+            self.server.close()
+            await self.server.wait_closed()
+            await self.until(lambda: not j.of("sensor")[-1]["robot_ok"])
+
+    # ---- 접속 ----
+    async def test_version_mismatch_is_closed(self):
+        async with FakeJudge(self.url, version="B-0.1") as j:
+            await self.until(lambda: j.ws.closed)
+            self.assertEqual([m["type"] for _, m in j.got], ["hello"])
+        self.assertEqual(self.relay.link_state(), "none")
+
+    async def test_second_judge_is_refused(self):
+        async with FakeJudge(self.url) as first:
+            await self.drive(first)
+            async with FakeJudge(self.url) as second:
+                await self.until(lambda: second.ws.closed)
+                self.assertEqual(second.ws.close_code, 1013)
+            self.assertTrue(self.relay.auto)
+            self.assertTrue(self.moving())
+
+    async def test_status_shows_judge_link(self):
+        async def pi1_pi2():
+            return (await (await self.client.get("/api/status")).json())["links"]["pi1_pi2"]
+        self.assertEqual(await pi1_pi2(), "none")
+        async with FakeJudge(self.url):
+            await self.until(lambda: self.relay.link_state() == "ok")
+            self.assertEqual(await pi1_pi2(), "ok")
+        await self.until(lambda: self.relay._ws is None)
+        self.assertEqual(await pi1_pi2(), "lost")
+
+
+class ScanConvertTest(unittest.TestCase):
+    def test_out_of_range_becomes_null(self):
+        msg = {"angle_min": -3.14, "angle_increment": 0.01, "range_min": 0.1, "range_max": 10.0,
+               "ranges": [1.5, 0.0, 0.05, 11.0, math.inf, math.nan, None, 10.0]}
+        self.assertEqual(scan_to_b(msg), {"angle_min": -3.14, "angle_step": 0.01,
+                                          "ranges": [1.5, None, None, None, None, None, None, 10.0]})
+
+    def test_missing_or_bad_scan_is_empty(self):
+        for msg in (None, {}, {"angle_min": 0.0, "angle_increment": None, "ranges": [1.0]}):
+            self.assertEqual(scan_to_b(msg)["ranges"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

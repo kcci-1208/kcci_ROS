@@ -1,7 +1,7 @@
 """로봇 rosbridge 연결 (규약 A, 서버 쪽 클라이언트).
 
 로봇(또는 가짜 로봇 tools/mock_robot)의 rosbridge에 접속해 `/scan`·`/odom`·`/safety_state`를
-구독하고 최신 값과 받은 시각을 보관한다. 끊기면 다시 접속한다.
+구독하고 최신 값과 받은 시각을 보관한다. `/cmd_vel_auto` 발행과 서비스 호출도 한다. 끊기면 다시 접속한다.
 web 2.1에서 만들었고, 중계기(pi-hub 4.7)가 같은 모듈을 쓰도록 웹 API와 분리했다.
 """
 from __future__ import annotations
@@ -26,6 +26,9 @@ TOPICS = {
 }
 # 규약 A: 10 Hz로 줄여 구독한다. 실측 /odom은 180~200 Hz라 줄이지 않으면 로봇 CPU·Wi-Fi 부하가 크다 (docs/baseline.md §1)
 THROTTLE_MS = 100
+CMD_TOPIC = "/cmd_vel_auto"
+CMD_TYPE = "geometry_msgs/Twist"
+SEND_TIMEOUT = 0.3   # [제안] 이 시간 안에 보내지 못한 명령은 버린다 (규약 A watchdog 0.5초보다 짧게)
 
 
 class RobotUnavailable(Exception):
@@ -51,6 +54,7 @@ class RobotLink:
     _ws: Optional[aiohttp.ClientWebSocketResponse] = None
     _pending: dict = field(default_factory=dict)  # call_service id → Future
     _next_id: int = 0
+    _ready: bool = False  # /cmd_vel_auto advertise를 마쳤는가
 
     # ---- 실행 ----
     async def start(self) -> None:
@@ -78,6 +82,8 @@ class RobotLink:
                     for topic, typ in TOPICS.items():
                         await ws.send_str(json.dumps({"op": "subscribe", "topic": topic, "type": typ,
                                                       "throttle_rate": THROTTLE_MS}))
+                    await ws.send_str(json.dumps({"op": "advertise", "topic": CMD_TOPIC, "type": CMD_TYPE}))
+                    self._ready = True      # 여기부터 명령을 보낼 수 있다
                     async for m in ws:
                         if m.type == aiohttp.WSMsgType.TEXT:
                             self._on_text(m.data)
@@ -89,6 +95,7 @@ class RobotLink:
                 log.debug("로봇 접속 실패: %s", e)
             finally:
                 self._ws = None
+                self._ready = False
                 self._fail_pending("로봇 연결 끊김")
             if self.connected:
                 log.warning("로봇 연결 끊김, %.1f초 뒤 재접속", self.retry_s)
@@ -141,6 +148,21 @@ class RobotLink:
         if not resp.get("result"):
             raise RobotUnavailable(f"{service} 실패: {resp.get('values')}")
         return resp.get("values") or {}
+
+    # ---- 주행 명령 ----
+    async def send_cmd(self, v: float, w: float) -> bool:
+        """`/cmd_vel_auto`에 속도를 1회 발행한다. 연결이 없거나 제때 보내지 못하면 False."""
+        ws = self._ws
+        if ws is None or ws.closed or not self._ready:
+            return False
+        msg = {"linear": {"x": v, "y": 0.0, "z": 0.0}, "angular": {"x": 0.0, "y": 0.0, "z": w}}
+        try:
+            await asyncio.wait_for(ws.send_str(json.dumps(
+                {"op": "publish", "topic": CMD_TOPIC, "msg": msg})), SEND_TIMEOUT)
+            return True
+        except (asyncio.TimeoutError, aiohttp.ClientError, ConnectionError) as e:
+            log.warning("로봇에 명령을 보내지 못함 (%s)", type(e).__name__)
+            return False
 
     # ---- 상태 읽기 ----
     def fresh(self, topic: str) -> bool:

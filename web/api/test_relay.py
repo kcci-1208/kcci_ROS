@@ -288,6 +288,73 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: self.relay._ws is None)
         self.assertEqual(await pi1_pi2(), "lost")
 
+    # ---- 자동 모드 값 (web 2.4) ----
+    EMPTY = {"enabled": False, "state": None, "reason": None, "front_m": None, "person": None}
+    STOP = {"type": "state", "state": "STOP", "reason": "obstacle_front",
+            "front_m": 0.42, "left_m": 1.8, "right_m": 0.6, "person": None}
+
+    async def status(self):
+        return await (await self.client.get("/api/status")).json()
+
+    async def test_status_matches_contract_c(self):
+        async with FakeJudge(self.url) as j:
+            await self.drive(j)
+            await self.until(lambda: self.link.safety() == "ok")     # 첫 명령 전에는 boot
+            await j.send(self.STOP)
+            await self.until(lambda: self.relay.state)
+            s = await self.status()
+            self.assertEqual(s["auto"], {"enabled": True, "state": "STOP", "reason": "obstacle_front",
+                                         "front_m": 0.42, "person": None})
+            self.assertEqual(set(s), {"auto", "odom", "safety", "links", "sensors"})
+            self.assertEqual(set(s["odom"]), {"x", "y", "yaw", "v", "w"})
+            self.assertEqual(s["safety"], "ok")
+            self.assertEqual(s["links"], {"pc_pi1": "ok", "pi1_robot": "ok", "pi1_pi2": "ok"})
+            self.assertEqual(s["sensors"], {"scan": "ok", "odom": "ok", "camera": "none"})
+            await self.relay.set_auto(False)
+            self.assertFalse((await self.status())["auto"]["enabled"])
+            for person in (True, False):
+                await j.send({**self.STOP, "person": person})
+                await self.until(lambda: self.relay.state["person"] is person)
+                self.assertIs((await self.status())["auto"]["person"], person)
+
+    async def test_auto_is_empty_without_judge(self):
+        self.assertEqual((await self.status())["auto"], self.EMPTY)
+        async with FakeJudge(self.url) as j:
+            await self.drive(j)
+            await j.send(self.STOP)
+            await self.until(lambda: self.relay.state)
+        await self.until(lambda: self.relay._ws is None)
+        self.assertEqual((await self.status())["auto"], self.EMPTY)
+
+    async def test_old_state_is_not_shown(self):
+        """cmd는 계속 오는데 state만 멈춘 경우: 자동 모드는 그대로, 값은 비운다."""
+        async with FakeJudge(self.url) as j:
+            await self.drive(j)
+            await j.send(self.STOP)
+            await self.until(lambda: self.relay.auto_status()["state"] == "STOP")
+            t = time.monotonic()
+            await self.until(lambda: self.relay.auto_status()["state"] is None)
+            self.assertTrue(0.3 <= time.monotonic() - t <= 0.8)
+            self.assertEqual((await self.status())["auto"], {**self.EMPTY, "enabled": True})
+
+    async def test_bad_state_values_become_null(self):
+        bad = [("state", v) for v in ("RUN", 1, [], {}, None)]
+        bad += [("reason", v) for v in ("?", True, ["none"])]
+        bad += [("front_m", v) for v in ("0.4", True, -1, math.nan, math.inf, 10 ** 400, [1])]
+        bad += [("person", v) for v in (0, 1, "true", [])]
+        async with FakeJudge(self.url) as j:
+            await self.until(lambda: self.relay.link_state() == "ok")
+            for key, value in bad:
+                with self.subTest(key=key, value=str(value)[:10]):
+                    before = self.relay.state
+                    await j.send({**self.STOP, key: value})
+                    await self.until(lambda: self.relay.state is not before)
+                    auto = (await self.status())["auto"]
+                    self.assertIsNone(auto[key])
+                    self.assertEqual(auto["reason" if key != "reason" else "state"],
+                                     "obstacle_front" if key != "reason" else "STOP")
+            self.assertEqual(self.relay.link_state(), "ok")     # 값이 틀려도 연결은 유지
+
 
 class ScanConvertTest(unittest.TestCase):
     def test_out_of_range_becomes_null(self):

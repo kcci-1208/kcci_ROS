@@ -1,10 +1,13 @@
 """stella_web: 서버(파이1) 웹 API (규약 C).
 
-- web 2.1 `GET /api/status`: 로봇 값은 RobotLink(규약 A)에서 읽고, 판단(규약 B)·카메라는
-  아직 연결하지 않아 비어 있는 값으로 보낸다.
+- web 1.3 관제 화면: `/`에서 `web/ui/`의 파일을 보낸다.
+- web 2.1 `GET /api/status`: 로봇 값은 RobotLink(규약 A)에서 읽는다. 판단은 연결 상태(`pi1_pi2`)만
+  보내고, 자동 모드 값(2.4)과 카메라는 아직 비어 있다.
 - web 2.2 토큰 인증: `/api/` 요청은 `Authorization: Bearer <토큰>`이 맞아야 하고, 아니면 `401`.
   토큰은 환경 변수 `STELLA_WEB_TOKEN` [제안]에서만 읽는다.
-`POST /api/auto`(2.3), `POST /api/estop`(2.5)은 다음 작업이다.
+- web 2.5 `POST /api/estop`: 판단을 거치지 않고 로봇 `/estop`을 바로 호출. 응답 없으면 `503`.
+- pi-hub 4.7 중계기(Relay)를 같은 프로그램에서 함께 실행한다.
+`POST /api/auto`(2.3)는 다음 작업이다.
 
 실행 (저장소 루트에서, 가짜 로봇을 먼저 띄운 뒤):
     STELLA_WEB_TOKEN=<토큰> python web/api/stella_web.py --robot-url ws://127.0.0.1:9090
@@ -22,11 +25,16 @@ from typing import Optional
 from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from robot_link import RobotLink  # noqa: E402
+from relay import Relay  # noqa: E402
+from robot_link import RobotLink, RobotUnavailable  # noqa: E402
 
 log = logging.getLogger("stella_web")
 
 LINK_KEY = web.AppKey("robot_link", RobotLink)
+RELAY_KEY = web.AppKey("relay", Relay)
+ESTOP_TIMEOUT_KEY = web.AppKey("estop_timeout", float)
+ESTOP_SERVICE = "/estop"  # 규약 A: std_srvs/SetBool
+UI_DIR = Path(__file__).resolve().parents[1] / "ui"
 TOKEN_ENV = "STELLA_WEB_TOKEN"  # [제안] 환경 변수 이름
 
 
@@ -38,7 +46,8 @@ def error(status: int, reason: str) -> web.Response:
 def auth_middleware(token: str):
     """규약 C-1: `/api/` 요청에 `Authorization: Bearer <토큰>` 확인. 없거나 틀리면 401.
 
-    [미정] 화면 파일(HTML)은 브라우저가 처음 열 때 헤더를 붙일 수 없어 `/api/`에만 적용한다 (web 1.3에서 정함).
+    [제안] 화면 파일(`/`, `/ui/`)은 브라우저가 처음 열 때 헤더를 붙일 수 없어 토큰 없이 보낸다.
+    화면 파일에는 비밀 값을 넣지 않는다. 규약 C-1의 "모든 요청"과 달라 팀 확인이 필요하다 [미정].
     """
     expected = token.encode()
 
@@ -52,20 +61,21 @@ def auth_middleware(token: str):
     return mw
 
 
-def build_status(link: RobotLink) -> dict:
+def build_status(link: RobotLink, relay: Optional[Relay] = None) -> dict:
     """규약 C `GET /api/status` 응답 (docs/interfaces.md §4 예시 형식)."""
-    robot_ok = link.link_state() == "ok"
+    # 라이다만 끊겼을 때도 비상정지 같은 안전 상태는 보여야 하므로 pi1_robot이 아니라 해당 토픽으로 판단한다
+    safety_ok = link.connected and link.fresh("/safety_state")
     return {
-        # 판단 미연결: 자동 모드 값은 규약 B `state`를 받는 pi-hub 4.7 이후 채운다
+        # 자동 모드 값은 web 2.4에서 relay.auto·relay.state로 채운다
         "auto": {"enabled": False, "state": None, "reason": None, "front_m": None, "person": None},
         "odom": link.odom(),
-        # [제안] 로봇이 끊겼으면 마지막 값 대신 "unknown". 값 목록은 규약 A(safety 1.1)에서 확정
-        "safety": (link.safety() or "unknown") if robot_ok else "unknown",
+        # [제안] 안전 상태가 안 오면 마지막 값 대신 "unknown". 값 목록은 규약 A(safety 1.1)에서 확정
+        "safety": (link.safety() or "unknown") if safety_ok else "unknown",
         "links": {
             # 이 요청이 들어왔다는 것 자체가 PC↔서버 연결. 끊김 판정은 web 2.3
             "pc_pi1": "ok",
             "pi1_robot": link.link_state(),
-            "pi1_pi2": "none",  # 판단 연결은 pi-hub 4.7
+            "pi1_pi2": relay.link_state() if relay else "none",
         },
         "sensors": {
             "scan": link.sensor_state("/scan"),
@@ -75,20 +85,76 @@ def build_status(link: RobotLink) -> dict:
     }
 
 
+async def get_index(request: web.Request) -> web.FileResponse:
+    return web.FileResponse(UI_DIR / "index.html")
+
+
+async def ui_headers(request: web.Request, response: web.StreamResponse) -> None:
+    """화면 파일 응답 헤더. 다른 사이트의 파일·끼워 넣기를 막고, 고친 화면이 바로 보이게 한다."""
+    if not request.path.startswith("/api/"):
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cache-Control"] = "no-cache"
+
+
 async def get_status(request: web.Request) -> web.Response:
-    return web.json_response(build_status(request.app[LINK_KEY]))
+    return web.json_response(build_status(request.app[LINK_KEY], request.app.get(RELAY_KEY)))
 
 
-def create_app(link: RobotLink, token: Optional[str]) -> web.Application:
-    """token이 None이면 인증 없이 연다 (시험·로컬 확인용 `--no-auth`)."""
+async def post_estop(request: web.Request) -> web.Response:
+    """규약 C `POST /api/estop` (web 2.5). 판단을 거치지 않고 로봇 `/estop`을 바로 호출한다.
+
+    요청 {"engage": true|false} → 응답 {"engaged": true|false}.
+    로봇이 연결되어 있지 않거나 시간 안에 응답하지 않으면 503 (규약 C-3).
+    [제안] 로봇이 success:false로 답해도 503, 요청 형식이 틀리면 400.
+    [미정] 비상정지 시 자동 모드 끄기는 web 2.3(자동 모드)에서 붙인다.
+    """
+    try:
+        body = await request.json()
+    except ValueError:
+        return error(400, "bad_request")
+    engage = body.get("engage") if isinstance(body, dict) else None
+    if not isinstance(engage, bool):
+        return error(400, "bad_request")
+    link = request.app[LINK_KEY]
+    try:
+        values = await link.call_service(ESTOP_SERVICE, {"data": engage},
+                                         request.app[ESTOP_TIMEOUT_KEY])
+    except RobotUnavailable as e:
+        log.error("비상정지 %s 확인 안 됨: %s", "발동" if engage else "해제", e)
+        return error(503, "estop_not_confirmed")
+    if not values.get("success"):
+        log.error("비상정지 %s 실패: %s", "발동" if engage else "해제", values.get("message"))
+        return error(503, "estop_not_confirmed")
+    log.warning("비상정지 %s (로봇 확인: %s)", "발동" if engage else "해제", values.get("message"))
+    return web.json_response({"engaged": engage})
+
+
+def create_app(link: RobotLink, token: Optional[str], estop_timeout_s: float = 1.0,
+               relay: Optional[Relay] = None) -> web.Application:
+    """token이 None이면 인증 없이 연다 (시험·로컬 확인용 `--no-auth`). relay가 없으면 중계 없이 연다."""
     app = web.Application(middlewares=[auth_middleware(token)] if token else [])
     app[LINK_KEY] = link
+    app[ESTOP_TIMEOUT_KEY] = estop_timeout_s
+    if relay:
+        app[RELAY_KEY] = relay
+    app.on_response_prepare.append(ui_headers)
+    app.router.add_get("/", get_index)
+    app.router.add_static("/ui/", UI_DIR)
     app.router.add_get("/api/status", get_status)
+    app.router.add_post("/api/estop", post_estop)
 
     async def lifecycle(app: web.Application):
         await link.start()
-        yield
-        await link.stop()
+        try:
+            if relay:
+                await relay.start()
+            yield
+            if relay:
+                await relay.stop()      # 로봇 연결이 살아 있을 때 0을 보내고 닫는다
+        finally:
+            await link.stop()
 
     app.cleanup_ctx.append(lifecycle)
     return app
@@ -102,7 +168,15 @@ def main() -> None:
     ap.add_argument("--robot-url", default="ws://127.0.0.1:9090",
                     help="[미정] 로봇 rosbridge 주소 (기본: 가짜 로봇)")
     ap.add_argument("--stale", type=float, default=1.0,
-                    help="[제안] 로봇 값이 이 시간(초) 동안 안 오면 lost")
+                    help="[제안] /odom 등이 이 시간(초) 동안 안 오면 lost (/scan은 규약 A의 0.5초)")
+    ap.add_argument("--estop-timeout", type=float, default=1.0,
+                    help="[제안] 로봇이 비상정지에 이 시간(초) 안에 답하지 않으면 503")
+    ap.add_argument("--judge-host", default="127.0.0.1",
+                    help="[제안] 판단을 기다릴 주소. 파이2가 접속하려면 0.0.0.0")
+    ap.add_argument("--judge-port", type=int, default=8765, help="[제안] 판단을 기다릴 포트")
+    ap.add_argument("--judge-version", default="B-0.2", help="규약 B 버전. 판단과 같아야 한다")
+    ap.add_argument("--max-v", type=float, default=0.15,
+                    help="[결정 필요] 판단 cmd의 v 상한 m/s. 넘으면 무시한다")
     ap.add_argument("--no-auth", action="store_true",
                     help="[제안] 토큰 인증 끄기. 이 컴퓨터에서 시험할 때만 쓴다")
     args = ap.parse_args()
@@ -115,7 +189,9 @@ def main() -> None:
         # [제안] 인증 없이 열리는 사고를 막기 위해 토큰이 없으면 시작하지 않는다
         sys.exit(f"환경 변수 {TOKEN_ENV}이(가) 없습니다. 토큰을 설정하거나 시험용이면 --no-auth를 쓰세요.")
     link = RobotLink(url=args.robot_url, stale_s=args.stale)
-    web.run_app(create_app(link, token), host=args.host, port=args.port)
+    relay = Relay(link, host=args.judge_host, port=args.judge_port,
+                  version=args.judge_version, max_v=args.max_v)
+    web.run_app(create_app(link, token, args.estop_timeout, relay), host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

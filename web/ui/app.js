@@ -1,6 +1,6 @@
 "use strict";
-// 관제 화면 (web 1.3, 3.1). 규약 C: 0.5초마다 GET /api/status를 부르고, 버튼은 POST /api/auto·/api/estop을 부른다.
-// 끊긴 구간 색 표시와 시작 버튼 비활성은 web 3.2에서 붙인다.
+// 관제 화면 (web 1.3, 3.1, 3.2). 규약 C: 0.5초마다 GET /api/status를 부르고, 버튼은 POST /api/auto·/api/estop을 부른다.
+// 끊긴 구간은 빨간색으로 표시하고, 시작할 수 없는 상태면 시작 버튼을 비활성화한다.
 
 const POLL_MS = 500;
 const TIMEOUT_MS = 2000;          // [제안] 이 시간 안에 답이 없으면 서버 끊김으로 표시
@@ -45,11 +45,69 @@ function text(name, value) {
 function render(status) {
   // 서버는 /odom이 끊겨도 마지막 odom을 보낸다
   if (status && status.sensors?.odom !== "ok") status = { ...status, odom: null };
+  // 로봇이 끊기면 판단이 보낸 전방 거리도 예전 값이다
+  if (status && status.links?.pi1_robot !== "ok") status = { ...status, auto: { ...status.auto, front_m: null } };
   for (const el of fields) {
     const name = el.dataset.field;
-    el.textContent = text(name, name.split(".").reduce((o, k) => o?.[k], status));
+    const value = name === "links.pc_pi1" && !status ? "lost" : name.split(".").reduce((o, k) => o?.[k], status);
+    el.textContent = text(name, value);
+    el.classList.toggle("lost", isBad(name, value));
   }
-  if (!status) $("panel").querySelector('[data-field="links.pc_pi1"]').textContent = LINK.lost;
+  showBlocked(status);
+  showStopped(status);
+}
+
+/** 빨간색으로 보여 줄 값. 카메라처럼 아직 없는 센서(none)는 제외한다 */
+function isBad(name, value) {
+  if (name.startsWith("links.")) return value === "lost" || value === "none";
+  if (name.startsWith("sensors.")) return value === "lost";
+  return name === "safety" && (value === "estop" || value === "unknown");
+}
+
+/** 자동 시작을 막는 이유. 서버 web/api/relay.py의 start_block과 같은 기준 */
+function startBlocks(status) {
+  if (!status) return ["서버 끊김"];
+  const why = [];
+  if (status.links?.pi1_robot !== "ok") why.push("로봇 끊김");
+  if (status.links?.pi1_pi2 !== "ok") why.push("판단 끊김");
+  if (status.safety === "estop") why.push("비상정지 중");
+  else if (status.safety === "unknown" && status.links?.pi1_robot === "ok") why.push("로봇 안전 상태 모름");
+  return why;
+}
+
+let starting = false;       // 자동 시작 요청의 답을 기다리는 중
+
+function showBlocked(status) {
+  const why = startBlocks(status);
+  $("auto-start").disabled = starting || why.length > 0 || status.auto?.enabled === true;
+  const message = why.length ? `시작할 수 없음: ${why.join(", ")}` : "";
+  if ($("blocked").textContent !== message) $("blocked").textContent = message;
+}
+
+/** 자동 모드인데 판단이 로봇을 세운 이유를 크게 보여 준다 */
+function showStopped(status) {
+  const auto = status?.auto;
+  const show = auto?.enabled === true && auto.state === "STOP";
+  $("stopped").hidden = !show;
+  if (!show) return;
+  const front = auto.front_m === null ? "" : ` (${text("auto.front_m", auto.front_m)})`;
+  const message = `정지: ${text("auto.reason", auto.reason)}${front}. 앞이 비었는지 확인하고 자동 정지, 자동 시작을 차례로 누르면 다시 출발합니다.`;
+  if ($("stopped").textContent !== message) $("stopped").textContent = message;
+}
+
+let wasEnabled = false;     // 마지막으로 본 자동 모드
+let expectOff = false;      // 자동 정지나 비상정지를 눌러 꺼지는 것이 당연한 상태
+
+/** 누르지 않았는데 자동 모드가 꺼졌으면 알린다. 자세한 원인은 서버 기록에 남는다 */
+function watchAutoOff(status) {
+  if (!status) return;
+  const enabled = status.auto?.enabled === true;
+  if (wasEnabled && !enabled && !expectOff) {
+    const why = startBlocks(status);
+    result(`자동 모드가 꺼졌습니다${why.length ? `: ${why.join(", ")}` : ". 연결이 잠시 끊겼을 수 있습니다"}`, "bad");
+  }
+  if (enabled && !wasEnabled) expectOff = false;
+  wasEnabled = enabled;
 }
 
 function notice(message, lost = false) {
@@ -104,6 +162,7 @@ async function poll() {
     $("forget").hidden = !token;
   }
   render(status);
+  watchAutoOff(status);
   if (status) notice("서버 연결됨");
   else notice(code === null ? "서버 끊김. 다시 연결하는 중" : `서버 오류 (${code}). 다시 시도하는 중`, true);
   timer = setTimeout(poll, Math.max(0, POLL_MS - (Date.now() - started)));
@@ -157,7 +216,7 @@ function resetControls() {
   lastPress++;
   unconfirmRelease();
   result("");
-  $("auto-start").disabled = false;
+  starting = wasEnabled = expectOff = false;
 }
 
 /** 돌려주는 값: {code, body}. 서버가 답하지 않으면 code가 null. 토큰이 바뀌었으면 null */
@@ -193,8 +252,11 @@ async function press(waiting, path, body, done) {
 }
 
 // 비상정지는 확인을 묻지 않고, 어떤 상태에서도 누를 수 있다 (규약 C-4)
-$("estop").addEventListener("click", () => press("비상정지 보내는 중", "/api/estop", { engage: true },
-  (r) => (r.code === 200 && r.body.engaged === true ? ["비상정지했습니다", "good"] : [ESTOP_FAILED, "bad"])));
+$("estop").addEventListener("click", () => {
+  expectOff = true;
+  press("비상정지 보내는 중", "/api/estop", { engage: true },
+    (r) => (r.code === 200 && r.body.engaged === true ? ["비상정지했습니다", "good"] : [ESTOP_FAILED, "bad"]));
+});
 
 $("estop-release").addEventListener("click", () => {
   if (confirmTimer === null) {
@@ -211,18 +273,21 @@ $("estop-release").addEventListener("click", () => {
 });
 
 $("auto-start").addEventListener("click", async () => {
-  $("auto-start").disabled = true;
+  starting = $("auto-start").disabled = true;
   await press("자동 시작 보내는 중", "/api/auto", { enable: true }, (r) => {
     if (r.code === 200 && r.body.enabled === true) return ["자동 주행을 시작했습니다", "good"];
     if (r.code === 409) return [`시작할 수 없음: ${REFUSED[r.body.error] ?? r.body.error}`, "bad"];
     return ["시작을 확인하지 못했습니다. 화면의 자동 모드를 확인하세요", "bad"];
   });
-  $("auto-start").disabled = false;
+  starting = false;       // 버튼은 다음 상태 조회(0.5초)에서 다시 켜진다
 });
 
-$("auto-stop").addEventListener("click", () => press("자동 정지 보내는 중", "/api/auto", { enable: false },
-  (r) => (r.code === 200 && r.body.enabled === false
-    ? ["자동 주행을 정지했습니다", "good"]
-    : ["정지를 확인하지 못했습니다. 로봇이 움직이면 비상정지를 누르세요", "bad"])));
+$("auto-stop").addEventListener("click", () => {
+  expectOff = true;
+  press("자동 정지 보내는 중", "/api/auto", { enable: false },
+    (r) => (r.code === 200 && r.body.enabled === false
+      ? ["자동 주행을 정지했습니다", "good"]
+      : ["정지를 확인하지 못했습니다. 로봇이 움직이면 비상정지를 누르세요", "bad"]));
+});
 
 poll();

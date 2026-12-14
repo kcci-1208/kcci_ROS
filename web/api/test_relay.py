@@ -20,7 +20,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "tools" / "mock_robot"))
 import mock_robot as mr  # noqa: E402
 from relay import Relay, scan_to_b  # noqa: E402
-from robot_link import RobotLink  # noqa: E402
+from robot_link import RobotLink, RobotUnavailable  # noqa: E402
 from stella_web import create_app  # noqa: E402
 
 
@@ -287,6 +287,265 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await pi1_pi2(), "ok")
         await self.until(lambda: self.relay._ws is None)
         self.assertEqual(await pi1_pi2(), "lost")
+
+    # ---- 자동 모드 값 (web 2.4) ----
+    EMPTY = {"enabled": False, "state": None, "reason": None, "front_m": None, "person": None}
+    STOP = {"type": "state", "state": "STOP", "reason": "obstacle_front",
+            "front_m": 0.42, "left_m": 1.8, "right_m": 0.6, "person": None}
+
+    async def status(self):
+        return await (await self.client.get("/api/status")).json()
+
+    async def test_status_matches_contract_c(self):
+        async with FakeJudge(self.url) as j:
+            await self.drive(j)
+            await self.until(lambda: self.link.safety() == "ok")     # 첫 명령 전에는 boot
+            await j.send(self.STOP)
+            await self.until(lambda: self.relay.state)
+            s = await self.status()
+            self.assertEqual(s["auto"], {"enabled": True, "state": "STOP", "reason": "obstacle_front",
+                                         "front_m": 0.42, "person": None})
+            self.assertEqual(set(s), {"auto", "odom", "safety", "links", "sensors"})
+            self.assertEqual(set(s["odom"]), {"x", "y", "yaw", "v", "w"})
+            self.assertEqual(s["safety"], "ok")
+            self.assertEqual(s["links"], {"pc_pi1": "ok", "pi1_robot": "ok", "pi1_pi2": "ok"})
+            self.assertEqual(s["sensors"], {"scan": "ok", "odom": "ok", "camera": "none"})
+            await self.relay.set_auto(False)
+            self.assertFalse((await self.status())["auto"]["enabled"])
+            for person in (True, False):
+                await j.send({**self.STOP, "person": person})
+                await self.until(lambda: self.relay.state["person"] is person)
+                self.assertIs((await self.status())["auto"]["person"], person)
+
+    async def test_auto_is_empty_without_judge(self):
+        self.assertEqual((await self.status())["auto"], self.EMPTY)
+        async with FakeJudge(self.url) as j:
+            await self.drive(j)
+            await j.send(self.STOP)
+            await self.until(lambda: self.relay.state)
+        await self.until(lambda: self.relay._ws is None)
+        self.assertEqual((await self.status())["auto"], self.EMPTY)
+
+    async def test_old_state_is_not_shown(self):
+        """cmd는 계속 오는데 state만 멈춘 경우: 자동 모드는 그대로, 값은 비운다."""
+        async with FakeJudge(self.url) as j:
+            await self.drive(j)
+            await j.send(self.STOP)
+            await self.until(lambda: self.relay.auto_status()["state"] == "STOP")
+            t = time.monotonic()
+            await self.until(lambda: self.relay.auto_status()["state"] is None)
+            self.assertTrue(0.3 <= time.monotonic() - t <= 0.8)
+            self.assertEqual((await self.status())["auto"], {**self.EMPTY, "enabled": True})
+
+    async def test_bad_state_values_become_null(self):
+        bad = [("state", v) for v in ("RUN", 1, [], {}, None)]
+        bad += [("reason", v) for v in ("?", True, ["none"])]
+        bad += [("front_m", v) for v in ("0.4", True, -1, math.nan, math.inf, 10 ** 400, [1])]
+        bad += [("person", v) for v in (0, 1, "true", [])]
+        async with FakeJudge(self.url) as j:
+            await self.until(lambda: self.relay.link_state() == "ok")
+            for key, value in bad:
+                with self.subTest(key=key, value=str(value)[:10]):
+                    before = self.relay.state
+                    await j.send({**self.STOP, key: value})
+                    await self.until(lambda: self.relay.state is not before)
+                    auto = (await self.status())["auto"]
+                    self.assertIsNone(auto[key])
+                    self.assertEqual(auto["reason" if key != "reason" else "state"],
+                                     "obstacle_front" if key != "reason" else "STOP")
+            self.assertEqual(self.relay.link_state(), "ok")     # 값이 틀려도 연결은 유지
+
+    # ---- 자동 시작·정지 API (web 2.3) ----
+    async def auto(self, enable):
+        r = await self.client.post("/api/auto", json={"enable": enable})
+        return r.status, await r.json()
+
+    async def ready(self):
+        """시작할 수 있을 때까지 기다린다."""
+        await self.until(lambda: self.relay.start_block() is None)
+
+    def enables(self, judge):
+        return [m["on"] for m in judge.of("enable")]
+
+    async def test_api_start_and_stop(self):
+        async with FakeJudge(self.url) as j:
+            await self.ready()
+            self.assertFalse(self.moving())     # 시작 요청 전에는 0만 나간다
+            self.assertEqual(await self.auto(True), (200, {"enabled": True}))
+            await self.until(self.moving)
+            t = time.monotonic()
+            self.assertEqual(await self.auto(False), (200, {"enabled": False}))
+            await self.until(lambda: not self.moving())
+            self.assertLess(time.monotonic() - t, 0.2)
+            await self.until(lambda: self.enables(j) == [False, True, False])
+
+    async def test_api_bad_request_is_400(self):
+        async with FakeJudge(self.url) as j:
+            await self.ready()
+            for body in ({}, {"enable": 1}, {"enable": "true"}, {"enable": None}, [True]):
+                r = await self.client.post("/api/auto", json=body)
+                self.assertEqual(r.status, 400, body)
+            r = await self.client.post("/api/auto", data="not json")
+            self.assertEqual(r.status, 400)
+            self.assertFalse(self.relay.auto)
+
+    async def test_start_refused_without_judge(self):
+        self.assertEqual(await self.auto(True), (409, {"error": "judge_lost"}))
+        self.assertEqual(await self.auto(False), (200, {"enabled": False}))     # 끄기는 항상 된다
+        async with FakeJudge(self.url) as j:
+            await self.ready()
+            j.sending = False       # 연결은 있지만 cmd가 없는 판단
+            await self.until(lambda: self.relay.link_state() == "lost")
+            self.assertEqual(await self.auto(True), (409, {"error": "judge_lost"}))
+            self.assertNotIn(True, self.enables(j))
+
+    async def test_start_refused_without_robot_or_safety(self):
+        async with FakeJudge(self.url) as j:
+            await self.ready()
+            on_text = self.link._on_text
+            self.link._on_text = lambda d: None if '"/safety_state"' in d else on_text(d)
+            await self.until(lambda: not self.link.fresh("/safety_state"))
+            self.assertEqual(await self.auto(True), (409, {"error": "safety_unknown"}))
+            self.link._on_text = on_text
+            await self.ready()
+            self.server.close()
+            await self.server.wait_closed()
+            await self.until(lambda: self.link.link_state() != "ok")
+            self.assertEqual(await self.auto(True), (409, {"error": "robot_lost"}))
+            self.assertFalse(self.relay.auto)
+
+    async def test_estop_turns_auto_off(self):
+        async with FakeJudge(self.url) as j:
+            await self.ready()
+            await self.auto(True)
+            await self.until(self.moving)
+            r = await self.client.post("/api/estop", json={"engage": True})
+            self.assertEqual(r.status, 200)
+            self.assertFalse(self.relay.auto)
+            await self.until(lambda: self.link.safety() == "estop")
+            self.assertEqual(await self.auto(True), (409, {"error": "estop"}))
+            await self.client.post("/api/estop", json={"engage": False})
+            await self.ready()
+            await asyncio.sleep(0.3)
+            self.assertFalse(self.relay.auto)       # 해제만으로 다시 출발하지 않는다
+            self.assertFalse(self.moving())
+            self.assertEqual(self.enables(j), [False, True, False])
+            self.assertEqual((await self.auto(True))[0], 200)
+
+    async def test_estop_turns_auto_off_even_if_robot_does_not_answer(self):
+        async with FakeJudge(self.url) as j:
+            await self.ready()
+            await self.auto(True)
+            await self.until(self.moving)
+
+            async def no_answer(*_):
+                self.assertFalse(self.relay.auto)   # 로봇의 답을 기다리기 전에 이미 꺼져 있다
+                raise RobotUnavailable("시험")
+            self.link.call_service = no_answer
+            r = await self.client.post("/api/estop", json={"engage": True})
+            self.assertEqual(r.status, 503)
+            await self.until(lambda: not self.moving())
+
+    async def test_start_right_after_estop_is_refused(self):
+        """로봇이 확인했지만 새 `/safety_state`가 아직 오지 않은 사이의 시작."""
+        async with FakeJudge(self.url):
+            await self.ready()
+            self.robot.build = lambda topic, build=self.robot.build: (
+                {"data": '{"mode":"ok"}'} if topic == "/safety_state" else build(topic))
+            await self.until(lambda: self.link.safety() == "ok")
+            await self.client.post("/api/estop", json={"engage": True})
+            self.assertEqual(self.link.safety(), "ok")
+            self.assertEqual(await self.auto(True), (409, {"error": "estop"}))
+            await self.client.post("/api/estop", json={"engage": False})
+            self.assertEqual((await self.auto(True))[0], 200)
+
+    async def test_safety_state_loss_turns_auto_off(self):
+        """안전 노드만 죽은 경우. 다시 살아나도 저절로 출발하지 않는다."""
+        async with FakeJudge(self.url) as j:
+            await self.ready()
+            await self.auto(True)
+            await self.until(self.moving)
+            on_text, t0 = self.link._on_text, time.monotonic()
+            self.link._on_text = lambda data: None if "/safety_state" in data[:60] else on_text(data)
+            await self.until(lambda: not self.relay.auto, 1.5)
+            self.assertGreater(time.monotonic() - t0, 0.8)
+            await self.until(lambda: not self.moving() and self.enables(j)[-1] is False)
+            self.assertEqual(await self.auto(True), (409, {"error": "safety_unknown"}))
+            self.link._on_text = on_text
+            await self.ready()
+            await asyncio.sleep(0.3)
+            self.assertFalse(self.relay.auto or self.moving())
+
+    async def test_estop_from_elsewhere_turns_auto_off(self):
+        """화면을 거치지 않고 로봇에서 비상정지가 걸린 경우."""
+        async with FakeJudge(self.url) as j:
+            await self.ready()
+            await self.auto(True)
+            await self.until(self.moving)
+            self.robot.on_estop(True)
+            await self.until(lambda: not self.relay.auto, 0.5)
+            await self.until(lambda: self.enables(j)[-1] is False)
+
+    async def test_lidar_loss_turns_auto_off(self):
+        async with FakeJudge(self.url) as j:
+            await self.ready()
+            await self.auto(True)
+            await self.until(self.moving)
+            on_text = self.link._on_text
+            self.link._on_text = lambda d: None if '"/scan"' in d else on_text(d)
+            t = time.monotonic()
+            await self.until(lambda: not self.moving())
+            self.assertLess(time.monotonic() - t, 0.8)
+            self.link._on_text = on_text
+            await self.ready()
+            await asyncio.sleep(0.3)
+            self.assertFalse(self.moving())         # 라이다가 돌아와도 저절로 출발하지 않는다
+
+    async def test_browser_silence_turns_auto_off(self):
+        async with FakeJudge(self.url) as j:
+            await self.ready()
+            await self.auto(True)
+            for _ in range(6):                      # 0.5초마다 요청하면 2초가 넘어도 계속 켜져 있다
+                await asyncio.sleep(0.5)
+                self.assertTrue((await self.status())["auto"]["enabled"])
+            t = time.monotonic()
+            await self.until(lambda: not self.relay.auto)
+            self.assertTrue(1.9 <= time.monotonic() - t <= 2.3, time.monotonic() - t)
+            await self.until(lambda: not self.moving() and self.enables(j)[-1] is False)
+            self.assertFalse((await self.status())["auto"]["enabled"])  # 돌아와도 꺼진 채
+            await asyncio.sleep(0.3)
+            self.assertFalse(self.moving())
+
+    async def test_unauthorized_requests_do_not_count_as_browser(self):
+        relay = Relay(RobotLink(url="ws://127.0.0.1:1"), port=0)
+        async with TestClient(TestServer(create_app(relay.link, "t", relay=relay))) as c:
+            self.assertEqual((await c.get("/api/status")).status, 401)
+            self.assertEqual((await c.post("/api/auto", json={"enable": True})).status, 401)
+            self.assertEqual(relay._browser_t, -math.inf)
+            await c.get("/api/status", headers={"Authorization": "Bearer t"})
+            self.assertGreater(relay._browser_t, 0)
+
+    async def test_stop_wins_over_start(self):
+        async with FakeJudge(self.url) as j:
+            await self.ready()
+            for _ in range(10):
+                await asyncio.gather(self.auto(True), self.auto(False))
+                if self.relay.auto:     # 정지가 먼저 처리된 경우
+                    await self.auto(False)
+                await self.until(lambda: not self.moving())
+                self.assertFalse(self.relay.auto)
+            await self.until(lambda: self.enables(j)[-1] is False)
+
+    async def test_restart_tells_judge_off_first(self):
+        """서버가 끈 직후 시작해도 판단은 off → on 순서로 받는다 (판단의 정지 잠금을 풀기 위해)."""
+        async with FakeJudge(self.url) as j:
+            await self.ready()
+            await self.auto(True)
+            self.relay.auto_off("시험")
+            self.assertTrue(await self.relay.set_auto(True))
+            await self.until(lambda: len(self.enables(j)) >= 4)
+            self.assertEqual(self.enables(j), [False, True, False, True])
+            self.assertTrue(self.relay.auto)
 
 
 class ScanConvertTest(unittest.TestCase):

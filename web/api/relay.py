@@ -4,8 +4,10 @@
 - RobotLink의 최신 값을 모아 0.1초마다 `sensor`로 보낸다.
 - 판단의 `cmd`를 0.1초마다 로봇 `/cmd_vel_auto`로 보낸다. 값이 바뀌면 기다리지 않고 바로 보낸다 [제안].
 - 자동 모드가 꺼져 있거나, 판단이 끊겼거나, `cmd`가 0.5초 동안 없으면 로봇에 0을 보낸다.
+- web 2.3: 브라우저 요청이 2초 동안 없거나, 로봇이 끊겼거나, 비상정지 중이면 자동 모드를 끈다.
+  꺼진 뒤에는 조건이 풀려도 저절로 켜지지 않는다.
 
-자동 모드를 켜고 끄는 API는 web 2.3, 영상 `frame`은 pi-hub 4.9에서 만든다.
+영상 `frame`은 pi-hub 4.9에서 만든다.
 메시지 형식은 docs/contracts-draft.md 규약 B.
 """
 from __future__ import annotations
@@ -31,6 +33,7 @@ SEND_TIMEOUT = 0.5      # [제안] 판단이 이만큼 받지 못하면 연결�
 HEARTBEAT = 1.0         # [제안] 전원이 꺼진 판단이 자리를 차지하지 않게 WebSocket ping으로 확인
 MAX_W = 1.0             # 규약 B-3: w -1.0 ~ 1.0
 STATE_TIMEOUT = 0.5     # [제안] state가 이만큼 없으면 화면에 예전 값을 보내지 않는다 (cmd와 같은 기준)
+SAFETY_STARTABLE = ("ok", "timeout", "boot")    # 규약 A mode 중 시작할 수 있는 값 (estop 제외)
 # 규약 B `state`의 값 목록
 STATES = ("IDLE", "FORWARD", "STOP", "TURN")
 REASONS = ("none", "obstacle_front", "person", "no_free_space", "turn_timeout",
@@ -80,6 +83,7 @@ class Relay:
     port: int = 8765            # [제안] 판단 클라이언트(hub/judge_client.py)의 기본값과 같음
     version: str = "B-0.2"
     max_v: float = 0.15         # [결정 필요] 규약 B-3 v 상한
+    browser_timeout_s: float = 2.0      # 규약 C-1: 브라우저 요청이 이만큼 없으면 자동 모드 끔
     auto: bool = False
     state: Optional[dict] = None        # 판단이 보낸 마지막 `state`. 화면에는 auto_status()로 보낸다
     ever_connected: bool = False
@@ -87,6 +91,8 @@ class Relay:
     _cmd: tuple = (0.0, 0.0)
     _cmd_t: float = -math.inf
     _state_t: float = -math.inf
+    _browser_t: float = -math.inf
+    _tell_off: bool = False     # 서버가 자동 모드를 껐지만 아직 판단에 알리지 않음
     _seq: int = 0
     _wake: asyncio.Event = field(default_factory=asyncio.Event)
     _runner: Optional[web.AppRunner] = None
@@ -112,7 +118,7 @@ class Relay:
         """자동 모드를 끄고 로봇에 0을 보낸 뒤 닫는다."""
         # cancel()을 쓰지 않는다: 깨우기와 겹치면 Python 3.11의 wait_for가 취소를 삼켜 루프가 끝나지 않는다
         self._closing = True
-        self._auto_off("서버 종료")
+        self.auto_off("서버 종료")
         if self._task:
             await self._task
         await self.link.send_cmd(0.0, 0.0)
@@ -122,27 +128,67 @@ class Relay:
             await self._runner.cleanup()
 
     # ---- 자동 모드 ----
+    def start_block(self) -> Optional[str]:
+        """자동 모드를 켤 수 없는 이유. 켤 수 있으면 None (규약 C-3의 409)."""
+        if self.link.link_state() != "ok":
+            return "robot_lost"
+        mode = self.link.safety() if self.link.fresh("/safety_state") else None
+        if mode == "estop":
+            return "estop"
+        if mode not in SAFETY_STARTABLE:
+            return "safety_unknown"     # [제안] 비상정지 중인지 알 수 없으면 켜지 않는다
+        return None if self.link_state() == "ok" else "judge_lost"
+
     async def set_auto(self, on: bool) -> bool:
-        """자동 모드를 켜고 끄고 판단에 `enable`을 보낸다. 켜려면 판단이 붙어 있어야 한다.
+        """자동 모드를 켜고 끄고 판단에 `enable`을 보낸다. 켤 수 없는 상태면 False (start_block).
 
         돌려주는 값: 판단에 `enable`을 보냈으면 True. 끄기는 판단이 없어도 서버 쪽은 바로 꺼진다.
         """
-        ws = self._ws
         if not on:
-            self._auto_off("사용자 정지")
-        if ws is None or (on and not self._cmd_fresh()):
+            self.auto_off("사용자 정지")
+            self._tell_off = True       # 이미 꺼져 있어도 판단에 알린다
+            return await self._send_off()
+        if self.start_block():
             return False
-        if on:
-            self.auto = True    # 보내기 전에 켜 둔다. 보내는 사이 끄기가 들어오면 끄기가 이긴다
-            log.info("자동 모드 켬")
-        return await self._send(ws, {"type": "enable", "on": on})   # 실패하면 _drop이 다시 끈다
+        # 서버가 방금 껐다면 그 사실을 먼저 알린다. 판단은 껐다 켜야 정지 잠금을 푼다
+        if self._tell_off and not await self._send_off():
+            return False
+        ws = self._ws
+        if ws is None or self.start_block():
+            return False
+        self._browser_t = time.monotonic()
+        self.auto = True    # 보내기 전에 켜 둔다. 보내는 사이 끄기가 들어오면 끄기가 이긴다
+        log.info("자동 모드 켬")
+        return await self._send(ws, {"type": "enable", "on": True})     # 실패하면 _drop이 다시 끈다
 
-    def _auto_off(self, why: str) -> bool:
-        was, self.auto = self.auto, False
-        if was:
+    def auto_off(self, why: str) -> None:
+        """자동 모드를 바로 끈다. 로봇에 0, 판단에 `enable on:false`는 로봇 명령 루프가 이어서 보낸다."""
+        if self.auto:
+            self.auto = False
+            self._tell_off = True
             log.warning("자동 모드 끔: %s", why)
         self._wake.set()
-        return was
+
+    async def _send_off(self) -> bool:
+        self._tell_off = False
+        ws = self._ws
+        return ws is not None and await self._send(ws, {"type": "enable", "on": False})
+
+    def browser_seen(self) -> None:
+        """브라우저의 `GET /api/status`가 왔다. 어느 브라우저인지는 구분하지 않는다 (규약 C-1)."""
+        self._browser_t = time.monotonic()
+
+    def _must_stop(self) -> Optional[str]:
+        """자동 모드를 꺼야 하는 이유. 없으면 None."""
+        if not self._cmd_fresh():
+            return f"판단 cmd가 {CMD_TIMEOUT}초 동안 없음"
+        if self.link.link_state() != "ok":
+            return "로봇 끊김"          # [제안] 라이다가 0.5초 끊긴 경우 포함
+        if self.link.safety() == "estop":
+            return "비상정지"           # [제안] 화면이 아닌 곳에서 발동한 경우 포함
+        if time.monotonic() - self._browser_t > self.browser_timeout_s:
+            return f"브라우저 요청이 {self.browser_timeout_s:g}초 동안 없음"
+        return None
 
     def _cmd_fresh(self) -> bool:
         return time.monotonic() - self._cmd_t <= CMD_TIMEOUT
@@ -185,9 +231,9 @@ class Relay:
                 pass
             self._wake.clear()
             try:
-                timed_out = self.auto and not self._cmd_fresh()
-                if timed_out:
-                    self._auto_off(f"판단 cmd가 {CMD_TIMEOUT}초 동안 없음")
+                why = self._must_stop() if self.auto else None
+                if why:
+                    self.auto_off(why)
                 out = self.output()
                 now = time.monotonic()
                 if out != last:
@@ -196,8 +242,8 @@ class Relay:
                 elif now >= due:
                     due = max(due + PERIOD, now)        # 타이머 오차가 쌓이지 않게 예정 시각 기준으로 센다
                     await self.link.send_cmd(*out)
-                if timed_out and self._ws is not None:
-                    await self._send(self._ws, {"type": "enable", "on": False})  # [제안] 판단도 같이 끔
+                if self._tell_off:
+                    await self._send_off()      # 로봇에 0을 보낸 다음에 판단에 알린다
             except Exception:  # 이 루프가 죽으면 로봇에 0도 못 보내므로 기록하고 계속한다
                 log.exception("로봇 명령 루프 오류")
                 due = time.monotonic() + PERIOD
@@ -236,7 +282,8 @@ class Relay:
         self._ws = None
         self._cmd, self._cmd_t = (0.0, 0.0), -math.inf
         self.state = None
-        self._auto_off(why)
+        self.auto_off(why)
+        self._tell_off = False      # 알릴 판단이 없다. 다시 붙으면 접속 직후 enable로 알린다
 
     async def _handle(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=HEARTBEAT, max_msg_size=64 * 1024)

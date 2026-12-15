@@ -9,7 +9,7 @@ STELLA N2 로봇의 안전 노드(ROS2 Humble·Foxy, ament_python). **`/cmd_vel`
 |---|---|
 | `/cmd_vel_auto` (서버 → 로봇) | 0.5초 끊기면 0 속도(`mode: timeout`), 속도 상한(0.2 m/s, 1.5 rad/s)으로 자름 |
 | `/estop` (SetBool 서비스) | `true` 발동: 모든 입력 무시하고 0 (`estop`), `false` 해제 |
-| `/scan` | 정면 ±30° 최소 거리가 0.25 m 미만이거나 2초 이상 끊기면 **전진만** 막음 |
+| `/scan` | 정면 ±30° 최소 거리가 0.25 m 미만이거나 2초 이상 끊기면 **전진만** 막음. 끊김이 시작될 때 `/scan 이 N초 넘게 들어오지 않음`, 돌아올 때 `/scan 복구: N초 끊겼다가…`를 한 줄씩 로그에 남김(라이다 끊김 횟수를 세는 용도, `docs/robot-troubleshooting.md`) |
 
 출력: `/cmd_vel` 20 Hz(정지 중에도 0을 계속), `/safety_state` 10 Hz(JSON: `mode`, `v`, `w`, `last_cmd_age`).
 부팅 직후에는 명령이 올 때까지 0을 내보낸다(`boot`).

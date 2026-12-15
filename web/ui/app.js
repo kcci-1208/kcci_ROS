@@ -294,7 +294,7 @@ async function press(waiting, path, body, done) {
   if (r && mine === lastPress) result(...done(r));
 }
 
-// 비상정지는 확인을 묻지 않고, 어떤 상태에서도 누를 수 있다 (규약 C-4)
+// 비상정지는 확인을 묻지 않고, 어떤 상태에서도 누를 수 있다 (규약 C-1.0 화면)
 $("estop").addEventListener("click", () => {
   expectOff = true;
   press("비상정지 보내는 중", "/api/estop", { engage: true },

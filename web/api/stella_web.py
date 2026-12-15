@@ -42,15 +42,15 @@ TOKEN_ENV = "STELLA_WEB_TOKEN"  # [제안] 환경 변수 이름
 
 
 def error(status: int, reason: str) -> web.Response:
-    """[제안] 오류 응답 본문 {"error": "<짧은 이유>"}"""
+    """오류 응답 본문 {"error": "<짧은 이유>"} (규약 C-1.0 오류 응답)"""
     return web.json_response({"error": reason}, status=status)
 
 
 def auth_middleware(token: str):
-    """규약 C-1: `/api/` 요청에 `Authorization: Bearer <토큰>` 확인. 없거나 틀리면 401.
+    """규약 C-1.0 연결과 인증: `/api/` 요청에 `Authorization: Bearer <토큰>` 확인. 없거나 틀리면 401.
 
-    [제안] 화면 파일(`/`, `/ui/`)은 브라우저가 처음 열 때 헤더를 붙일 수 없어 토큰 없이 보낸다.
-    화면 파일에는 비밀 값을 넣지 않는다. 규약 C-1의 "모든 요청"과 달라 팀 확인이 필요하다 [미정].
+    화면 파일(`/`, `/ui/`)은 브라우저가 처음 열 때 헤더를 붙일 수 없어 토큰 없이 보낸다.
+    화면 파일에는 비밀 값을 넣지 않는다.
     """
     expected = token.encode()
 
@@ -127,7 +127,7 @@ async def post_auto(request: web.Request) -> web.Response:
     """규약 C `POST /api/auto` (web 2.3). 요청 {"enable": true|false} → 응답 {"enabled": true|false}.
 
     로봇·판단이 끊겼거나 비상정지 중이면 409. 끄기는 판단이 끊겨 있어도 성공한다.
-    [제안] 409 본문은 {"error": "robot_lost"|"judge_lost"|"estop"|"safety_unknown"|"stopped"}.
+    409 본문(규약 C-1.0)은 {"error": "robot_lost"|"judge_lost"|"estop"|"safety_unknown"|"stopped"}.
     """
     enable = await read_flag(request, "enable")
     if enable is None:
@@ -150,9 +150,9 @@ async def post_estop(request: web.Request) -> web.Response:
     """규약 C `POST /api/estop` (web 2.5). 판단을 거치지 않고 로봇 `/estop`을 바로 호출한다.
 
     요청 {"engage": true|false} → 응답 {"engaged": true|false}.
-    로봇이 연결되어 있지 않거나 시간 안에 응답하지 않으면 503 (규약 C-3).
-    [제안] 로봇이 success:false로 답해도 503, 요청 형식이 틀리면 400.
-    [제안] 발동하면 로봇의 답을 기다리지 않고 자동 모드도 끈다. 해제해도 다시 켜지지 않는다.
+    로봇이 연결되어 있지 않거나 시간 안에 응답하지 않으면 503 (규약 C-1.0 오류 응답).
+    로봇이 success:false로 답해도 503, 요청 형식이 틀리면 400 (규약 C-1.0).
+    발동하면 로봇의 답을 기다리지 않고 자동 모드도 끈다. 해제해도 다시 켜지지 않는다 (규약 C-1.0 규칙).
     """
     engage = await read_flag(request, "engage")
     if engage is None:

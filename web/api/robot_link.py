@@ -1,6 +1,6 @@
 """로봇 rosbridge 연결 (규약 A, 서버 쪽 클라이언트).
 
-로봇(또는 가짜 로봇 tools/mock_robot)의 rosbridge에 접속해 `/scan`·`/odom`·`/safety_state`를
+로봇(또는 가짜 로봇 tools/mock_robot)의 rosbridge에 접속해 `/scan_reliable`·`/odom`·`/safety_state`를
 구독하고 최신 값과 받은 시각을 보관한다. `/cmd_vel_auto` 발행과 서비스 호출도 한다. 끊기면 다시 접속한다.
 web 2.1에서 만들었고, 중계기(pi-hub 4.7)가 같은 모듈을 쓰도록 웹 API와 분리했다.
 """
@@ -19,14 +19,17 @@ import aiohttp
 log = logging.getLogger("robot_link")
 
 # 규약 A 초안 (docs/interfaces.md §2). 이름·타입이 바뀌면 여기만 고친다.
+# 라이다는 /scan을 BEST_EFFORT로 내고 Foxy rosbridge는 RELIABLE로 구독해서 /scan을 받지 못한다.
+# 로봇의 scan_relay가 같은 내용을 /scan_reliable(RELIABLE)로 다시 내고, 서버는 그것을 받는다 (12/15 실측, PR #51).
+SCAN_TOPIC = "/scan_reliable"
 TOPICS = {
-    "/scan": "sensor_msgs/LaserScan",
+    SCAN_TOPIC: "sensor_msgs/LaserScan",
     "/odom": "nav_msgs/Odometry",
     "/safety_state": "std_msgs/String",
 }
 # 규약 A: 10 Hz로 줄여 구독한다. 실측 /odom은 180~200 Hz라 줄이지 않으면 로봇 CPU·Wi-Fi 부하가 크다 (docs/baseline.md §1)
 THROTTLE_MS = 100
-SCAN_TIMEOUT = 0.5    # 규약 A-5: /scan이 이만큼 없으면 로봇 끊김
+SCAN_TIMEOUT = 0.5    # 규약 A-5: 스캔(SCAN_TOPIC)이 이만큼 없으면 로봇 끊김
 CMD_TOPIC = "/cmd_vel_auto"
 CMD_TYPE = "geometry_msgs/Twist"
 SEND_TIMEOUT = 0.3   # [제안] 이 시간 안에 보내지 못한 명령은 버린다 (규약 A watchdog 0.5초보다 짧게)
@@ -48,7 +51,7 @@ class RobotLink:
     retry_s: float = 1.0                # pi-hub spec: 1초마다 재접속
     connect_timeout_s: float = 1.0      # [제안] 접속 시도 1번의 제한 시간. 꺼진 로봇 때문에 재접속이 밀리지 않게 한다
     heartbeat_s: float = 1.0            # [제안] 이 시간 동안 조용하면 ping. 절반 시간 안에 답이 없으면 끊고 재접속
-    stale_s: float = 1.0                # [제안] 이 시간 동안 값이 안 오면 끊김(lost)으로 본다 (/scan은 SCAN_TIMEOUT)
+    stale_s: float = 1.0                # [제안] 이 시간 동안 값이 안 오면 끊김(lost)으로 본다 (스캔은 SCAN_TIMEOUT)
     latest: dict = field(default_factory=lambda: {t: Latest() for t in TOPICS})
     connected: bool = False
     ever_connected: bool = False
@@ -174,7 +177,7 @@ class RobotLink:
     # ---- 상태 읽기 ----
     def fresh(self, topic: str) -> bool:
         t = self.latest[topic].t
-        limit = SCAN_TIMEOUT if topic == "/scan" else self.stale_s
+        limit = SCAN_TIMEOUT if topic == SCAN_TOPIC else self.stale_s
         return t is not None and time.monotonic() - t <= limit
 
     def sensor_state(self, topic: str) -> str:
@@ -184,8 +187,8 @@ class RobotLink:
         return "ok" if self.connected and self.fresh(topic) else "lost"
 
     def link_state(self) -> str:
-        """규약 C `links.pi1_robot` 값: ok / lost / none. 연결이 끊기거나 /scan이 0.5초 없으면 lost"""
-        if self.connected and self.fresh("/scan"):
+        """규약 C `links.pi1_robot` 값: ok / lost / none. 연결이 끊기거나 스캔이 0.5초 없으면 lost"""
+        if self.connected and self.fresh(SCAN_TOPIC):
             return "ok"
         return "lost" if self.ever_connected else "none"
 

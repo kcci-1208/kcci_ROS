@@ -22,7 +22,7 @@ from typing import Optional
 
 from aiohttp import WSMsgType, web
 
-from robot_link import RobotLink
+from robot_link import SCAN_TOPIC, RobotLink
 
 log = logging.getLogger("relay")
 
@@ -267,7 +267,7 @@ class Relay:
 
     def sensor(self) -> dict:
         """규약 B `sensor` 본문."""
-        return {"type": "sensor", "scan": scan_to_b(self.link.latest["/scan"].msg),
+        return {"type": "sensor", "scan": scan_to_b(self.link.latest[SCAN_TOPIC].msg),
                 "odom": self.link.odom(), "safety": self.link.safety(),
                 "robot_ok": self.link.link_state() == "ok"}     # 규약 A-5와 같은 기준
 

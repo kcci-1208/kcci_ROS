@@ -90,7 +90,7 @@ class MockRobotTest(unittest.IsolatedAsyncioTestCase):
             if m.get("op") == "publish":
                 counts[m["topic"]] += 1
         for topic, n in counts.items():
-            lo, hi = (13, 17) if topic == mr.SCAN_TOPIC else (16, 24)      # /scan은 실측 7.6 Hz
+            lo, hi = (13, 17) if topic == mr.SCAN_TOPIC else (16, 24)      # 스캔은 실측 7.6 Hz
             self.assertTrue(lo <= n <= hi, f"{topic}: 2초에 {n}개 (기대 {lo}~{hi}개)")
 
     async def test_scan_gap_stops_only_scan(self):

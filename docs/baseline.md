@@ -214,6 +214,7 @@ v2.0 `stella_md`는 구조가 다르다. 노드가 시작할 때 **모터 컨트
 | rosbridge `/scan` 구독 | **받지 못함** | 라이다는 `BEST_EFFORT`, Foxy rosbridge 1.1.2는 `RELIABLE`로 구독해 QoS가 맞지 않음. `scan_relay`로 `/scan_reliable`을 `RELIABLE`로 내보내 해결 |
 | `/estop` (파이1 → rosbridge) | 발동·해제 응답 `success: True`, `mode`가 `estop`→`boot` | 거치대에서 바퀴를 움직이지 않았다(명령 없음) |
 | 라이다 끊김 (재부팅 뒤 약 15분 관찰) | 2회는 약 6.9초 뒤 스스로 복구, 3회째는 9분 넘게 복구 안 됨. USB를 다시 꽂아도 `ydlidar_node`는 계속 `Failed to get scan` | 노드를 다시 시작해야 복구됨(`docs/robot-troubleshooting.md` §1) |
+| 라이다 끊김 (재부팅 뒤 5분 관찰, 2차) | 1회 끊김(7.0초)이 스스로 복구됨. 5분 중 약 7초. 복구 불가 상황은 없었다 | 서버 `pi1_robot`은 끊김 즉시 `lost`, 복구 1초 안에 `ok`. 안전 노드 로그에 끊김·복구가 한 쌍으로 남음. `Failed to get scan` 3줄(끊김 1회). 한 번의 관찰이라 주기나 복구 불가 조건은 단정하지 않는다 |
 | 끊김 때 시스템 반응 | 서버 `pi1_robot`이 끊김 0.5초 뒤 `lost`, 안전 노드는 2초 뒤 전진 차단, 복구 즉시 `ok` | `scan_monitor` 기록(서버 복사본 기준) |
 
 미측정: bringup 단독 CPU 재측정, 라이다 연속 가동 시간, `/scan` 지연(로봇·파이1 시계 차이 때문에 이 값은 신뢰하지 않아 적지 않음), 영상, 접근 제한.

@@ -30,6 +30,7 @@ flowchart LR
 | `/odom` | `nav_msgs/Odometry` | `stella_md_node` → 전체 | [사실] frame `odom`→`base_footprint` |
 | `/scan` | `sensor_msgs/LaserScan` | `ydlidar` → 전체 | [사실] frame `base_scan` |
 | `/imu` | `sensor_msgs/Imu` | `stella_ahrs` → 전체 | [사실] frame `imu_link` |
+| `/scan_reliable` | `sensor_msgs/LaserScan` | `stella_safety`의 `scan_relay` → 서버(rosbridge) | **[제안, 로봇·서버 담당 승인 필요]** `/scan`을 내용 그대로 `RELIABLE`로 재발행. 라이다는 `BEST_EFFORT`로 내는데 Foxy rosbridge(1.1.2)는 `RELIABLE`로 구독해 `/scan`을 받지 못한다(12/15 실측) |
 | `/camera` | `sensor_msgs/Image` | 공식 `stella_camera` → 전체 | 320×240, 10 Hz, 압축 없음 [초안: 공식 패키지 값, 실측 필요] |
 
 ## 2. 규약 A: 로봇 ↔ 서버(파이1) `v0.1 초안`
@@ -38,7 +39,7 @@ flowchart LR
 
 | 이름 | 타입 | 방향 | 주기 [초안] |
 |---|---|---|---|
-| `/scan` | `sensor_msgs/LaserScan` | 로봇 → 서버 | 10 Hz (`throttle_rate` 100 ms), 줄여 보낼지 `[결정 필요]` |
+| `/scan` → **`/scan_reliable`** `[제안]` | `sensor_msgs/LaserScan` | 로봇 → 서버 | 10 Hz (`throttle_rate` 100 ms), 줄여 보낼지 `[결정 필요]`. 12/15 실측: 로봇 안 7.2 Hz, rosbridge로 7.2 Hz. 서버(`web/api`)와 가짜 로봇(`tools/mock_robot`)이 구독·발행하는 토픽 이름을 `/scan_reliable`로 바꿔야 한다 `[서버 담당]` |
 | `/odom` | `nav_msgs/Odometry` | 로봇 → 서버 | 10 Hz로 줄여 구독 |
 | `/safety_state` | `std_msgs/String` (JSON) | 로봇 → 서버 | 10 Hz |
 | `/cmd_vel_auto` | `geometry_msgs/Twist` | 서버 → 로봇 | 10 Hz, 정지 중에도 0을 계속 보냄 |

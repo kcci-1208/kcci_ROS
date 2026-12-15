@@ -14,6 +14,13 @@ STELLA N2 로봇의 안전 노드(ROS2 Humble·Foxy, ament_python). **`/cmd_vel`
 출력: `/cmd_vel` 20 Hz(정지 중에도 0을 계속), `/safety_state` 10 Hz(JSON: `mode`, `v`, `w`, `last_cmd_age`).
 부팅 직후에는 명령이 올 때까지 0을 내보낸다(`boot`).
 
+## `scan_relay` (`/scan` → `/scan_reliable`)
+Foxy의 rosbridge(1.1.2)는 토픽을 `RELIABLE`로 구독해서 라이다가 `BEST_EFFORT`로 내는 `/scan`을 받지 못한다(12/15 실측). `scan_relay`가 `/scan`을 내용 그대로 `RELIABLE` `/scan_reliable`로 다시 발행하고, 서버는 이 토픽을 rosbridge로 받는다 `[제안, 규약 A 변경 승인 필요]`. 안전 노드는 원본 `/scan`을 그대로 쓰므로 영향이 없다.
+```
+ros2 launch stella_safety scan_relay.launch.py
+```
+로봇에서 Foxy 빌드와 실행, 파이1에서 rosbridge 수신은 확인했다(`docs/baseline.md` §6). 단위 테스트는 없다(ROS 노드 배선만 있다).
+
 ## 구성
 - `stella_safety/core.py`: 판단 로직(ROS 없이 동작). 시간을 밖에서 넣어서 시험하기 쉽다.
 - `stella_safety/safety_node.py`: ROS 노드. 메시지를 core에 넘기고 결과를 발행만 한다.

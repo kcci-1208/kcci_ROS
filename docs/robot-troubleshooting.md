@@ -104,6 +104,7 @@ timout count: 2
 - 안전 노드가 없는 상태(bringup만)에서는 라이다 로그의 `Failed to get scan`이 줄 수의 약 1/3이 끊김 횟수다(한 번에 3줄).
 - 후진과 회전은 막히지 않으므로 **지면 시험·시연 중에는 사람이 로봇을 보고 있는다.** 자동 주행은 전진이 막히면 목표에 못 가고 멈춘 것처럼 보인다.
 - **서버 화면에서는 이 상태와 "명령이 0"을 구분하지 못한다**(`/safety_state`가 둘 다 `v`=0, `mode`=`ok`). 구분하려면 규약 A의 `/safety_state`에 필드(예: 전진 차단 이유)를 더해야 한다. **[제안, 규약 변경이라 서버 담당 승인 필요]** 지금은 규약에 없는 필드를 만들지 않았다.
+- **12/15 관찰:** 재부팅 뒤 약 15분 동안 2회는 약 6.9초 뒤 스스로 복구됐고, 3회째는 9분 넘게 복구되지 않았다. 복구되지 않은 상태에서 **USB를 다시 꽂아도 `ydlidar_node`는 `Failed to get scan`을 계속 냈고**(장치 파일은 다시 생겼다), **bringup을 종료하고 다시 시작하자 복구됐다.** 아래 "자동 복구 후보"의 재시작 방식이 효과가 있을 가능성이 크다(라이다 노드만 재시작하는 방식은 아직 시험하지 않았다).
 - **자동 복구 후보(미구현, 미검증):** `/scan`이 30초 이상 없으면 라이다 노드만 다시 시작하는 감시. 먼저 사람이 복구 못 한 상태에서 `pkill -INT -f ydlidar_node` 뒤 노드를 다시 켜면 복구되는지 확인해야 한다. 효과를 모르는 상태에서 프로세스를 죽이는 코드를 넣지 않았다.
 
 ### 대응 순서 (로봇 SSH)
@@ -149,3 +150,20 @@ timout count: 2
 - 새 빌드 뒤에는 그 창을 닫고 **새 SSH 창**에서 `source ~/stella_env.sh`를 한다.
 - 확인: `ros2 pkg prefix <패키지>`가 `colcon_ws_v2/install/...`를 가리켜야 한다.
 - 순서 확인: `echo $AMENT_PREFIX_PATH | tr ':' '\n' | head`에서 `colcon_ws_v2` 항목이 `colcon_ws`보다 위에 있어야 한다.
+
+## 3. 로봇(Foxy)에 rosbridge를 설치할 때 (12/15)
+
+`sudo apt install ros-foxy-rosbridge-suite`가 바로 되지 않았다. 순서대로 막힌 점과 해결이다.
+
+1. `404 Not Found`: 로봇의 apt 목록이 오래돼 지금은 없는 `1.1.2` 파일을 가리켰다. `apt update`도 서명 오류로 갱신되지 않았다.
+2. `EXPKEYSIG`: ROS 저장소 서명 키(`/usr/share/keyrings/ros-archive-keyring.gpg`, 2022년 1월 파일)가 만료됐다. ROS 공식 저장소(`ros/rosdistro`)의 `ros.key`로 교체하면 `apt update`가 된다.
+3. 설치는 됐지만 rosbridge가 바로 죽었다: `undefined symbol: rosidl_runtime_c__String__copy`. 새 `ros-foxy-rosbridge-msgs`(1.3.1)가 로봇의 오래된 Foxy 기본 패키지(`rosidl-typesupport-c 1.0.2`)와 맞지 않았다. 기본 패키지를 올리면 로봇 환경이 바뀌므로 대신 **`~/colcon_ws/src`에 `rosbridge_suite` 1.1.2를 받아 소스 빌드**했다(`git clone --branch 1.1.2`, `colcon build --packages-up-to rosbridge_server`, 약 10분). 작업 공간의 설치가 시스템 패키지보다 먼저 쓰인다.
+4. rosbridge가 `/scan`을 받지 못했다(QoS 불일치). 해결은 `robot/stella_safety`의 `scan_relay`(`/scan_reliable`), 아래 §4와 `docs/interfaces.md`.
+
+## 4. 로봇에 노드가 중복으로 떠 있을 때 (12/15)
+
+SSH가 끊기면서 `ros2 launch`는 죽었는데 노드가 남은 채로 bringup을 다시 켜면 모터 드라이버(`stella_md_node`)까지 여러 개 뜬다. 12/15에 모터 노드 3개, rosbridge 2개가 떠 load average가 약 20이 됐고 rosbridge로 받는 모든 토픽이 2.5 Hz까지 떨어졌다.
+
+- 확인: `ps -eo pid,etime,pcpu,args | grep -E "[s]tella_md_node|[r]osbridge_websocket|[y]dlidar_node"`가 한 줄씩이어야 한다.
+- 정리: 로봇에서 `~/clean_restart.sh`(모든 관련 노드를 끄고 한 벌씩 다시 시작), 부팅 직후에는 `~/start_all.sh`(이미 떠 있으면 시작하지 않고 멈춘다). 두 스크립트는 로봇의 홈에만 있고 저장소에는 없다.
+- 주의: `ssh 로봇 'pkill -f 패턴'`은 명령 문자열 자체가 패턴에 걸려 SSH 세션을 끊을 수 있다. `pkill -f "[r]obot.launch"`처럼 대괄호를 쓰거나 스크립트 파일로 실행한다. `SIGINT`는 `setsid nohup`으로 띄운 프로세스에는 먹히지 않아 `SIGTERM`을 썼다. launch를 끄면 자식 노드가 남을 수 있어 노드를 따로 확인한다.

@@ -197,3 +197,23 @@ v2.0 `stella_md`는 구조가 다르다. 노드가 시작할 때 **모터 컨트
 | 라이다 `Failed to get scan` | 20.04에서도 재현. 라이다만 5분에 28줄, bringup 전체 10분(아무 명령 없음)에 45줄(15회, 모두 약 6초 뒤 복구) | `docs/robot-troubleshooting.md` "20.04(Foxy) 재설치 후 재시험" |
 
 미측정: `stella_md` 설정값(`ros2 param dump`가 현재 폴더에 파일로만 저장돼 `wheel_radius`·`axle_length`를 아직 읽지 못함), `cmd_vel` 중단 시 동작(§2)과 모터 구동·방향, `stella_safety`의 Foxy 빌드, rosbridge를 켠 상태의 CPU, CPU 3회 반복 측정, 라이다 15분 연속 시험.
+
+## 6. rosbridge 연결 측정 (12/15, 20.04 Foxy)
+
+파이1(Ubuntu 24.04)에서 로봇의 rosbridge에 접속해 잰 값이다. 모두 **한 번씩 잰 값**이고 반복하지 않았다. 로봇에는 bringup, 안전 노드(`stella_safety`), `scan_relay`, rosbridge 1.1.2(소스 빌드)가 한 벌씩 떠 있었다.
+
+| 항목 | 값 | 비고 |
+|---|---|---|
+| 재부팅 뒤 OS, `ROS_DISTRO` | Ubuntu 20.04.4, `foxy` | |
+| `/scan` (로봇 안) | 7.2 Hz(15초 108개), 재부팅 직후 3.7 Hz → 약 30초 뒤 6.9 Hz | 라이다 정상일 때 |
+| `/scan_reliable` (로봇 안) | `/scan`과 같은 개수 | `scan_relay`가 그대로 재발행 |
+| rosbridge로 받은 `/scan_reliable` | 7.2 Hz, 한 번에 719개 값 중 유효 약 340개 | `throttle_rate` 100 ms. 실제 최소 거리 약 0.32 m |
+| rosbridge로 받은 `/odom`, `/safety_state` | 7.7 Hz, 6.6 Hz | `throttle_rate` 100 ms. `/safety_state`는 로봇 안에서 10 Hz로 나오지만 rosbridge에서 줄어듦. 서버의 끊김 기준(1초)에는 문제없음 |
+| 로봇에 같은 노드가 중복으로 떠 있을 때 | 모든 토픽이 2.4~2.7 Hz, load average 약 20 | 모터 노드 3개, rosbridge 2개. 정리 뒤 위 값으로 회복 |
+| 로봇 CPU (정리 뒤 `top` 한 번) | `stella_md_node` 약 178%, `stella_ahrs_node` 약 111%, rosbridge 약 50%, 안전 노드 약 11%, `scan_relay` 약 20%(재시작 직후), load average 약 10 | bringup 단독 비교값은 이날 재지 않았다 |
+| rosbridge `/scan` 구독 | **받지 못함** | 라이다는 `BEST_EFFORT`, Foxy rosbridge 1.1.2는 `RELIABLE`로 구독해 QoS가 맞지 않음. `scan_relay`로 `/scan_reliable`을 `RELIABLE`로 내보내 해결 |
+| `/estop` (파이1 → rosbridge) | 발동·해제 응답 `success: True`, `mode`가 `estop`→`boot` | 거치대에서 바퀴를 움직이지 않았다(명령 없음) |
+| 라이다 끊김 (재부팅 뒤 약 15분 관찰) | 2회는 약 6.9초 뒤 스스로 복구, 3회째는 9분 넘게 복구 안 됨. USB를 다시 꽂아도 `ydlidar_node`는 계속 `Failed to get scan` | 노드를 다시 시작해야 복구됨(`docs/robot-troubleshooting.md` §1) |
+| 끊김 때 시스템 반응 | 서버 `pi1_robot`이 끊김 0.5초 뒤 `lost`, 안전 노드는 2초 뒤 전진 차단, 복구 즉시 `ok` | `scan_monitor` 기록(서버 복사본 기준) |
+
+미측정: bringup 단독 CPU 재측정, 라이다 연속 가동 시간, `/scan` 지연(로봇·파이1 시계 차이 때문에 이 값은 신뢰하지 않아 적지 않음), 영상, 접근 제한.

@@ -1,5 +1,5 @@
 "use strict";
-// 관제 화면 (web 1.3, 3.1, 3.2). 규약 C: 0.5초마다 GET /api/status를 부르고, 버튼은 POST /api/auto·/api/estop을 부른다.
+// 관제 화면 (web 1.3, 3.1, 3.2, 5.1). 규약 C: 0.5초마다 GET /api/status를 부르고, 버튼은 POST /api/auto·/api/estop을 부른다.
 // 끊긴 구간은 빨간색으로 표시하고, 시작할 수 없는 상태면 시작 버튼을 비활성화한다.
 
 const POLL_MS = 500;
@@ -7,6 +7,8 @@ const TIMEOUT_MS = 2000;          // [제안] 이 시간 안에 답이 없으면
 const COMMAND_TIMEOUT_MS = 3000;  // [제안] 버튼 요청을 기다리는 시간. 서버의 비상정지 확인(1초)보다 길다
 const CONFIRM_MS = 3000;          // [제안] 비상정지 해제는 이 시간 안에 한 번 더 눌러야 보낸다
 const CONFIRM_MIN_MS = 500;       // [제안] 실수로 두 번 빠르게 눌러 해제되지 않게 한다
+const LOG_MS = 2000;              // [제안] 기록(GET /api/log)을 부르는 간격
+const LOG_ROWS = 20;              // [제안] 화면에 보이는 기록 줄 수
 const TOKEN_KEY = "stella_token"; // [제안] 이 탭에만 저장(sessionStorage). 탭을 닫으면 지워진다
 
 const $ = (id) => document.getElementById(id);
@@ -123,6 +125,8 @@ function askToken(error = "") {
   round++;
   resetControls();
   clearTimeout(timer);
+  logAt = 0;
+  logShown = "";
   token = null;
   sessionStorage.removeItem(TOKEN_KEY);
   render(null);
@@ -163,9 +167,48 @@ async function poll() {
   }
   render(status);
   watchAutoOff(status);
+  if (status && Date.now() - logAt >= LOG_MS) loadLog(mine);
   if (status) notice("서버 연결됨");
   else notice(code === null ? "서버 끊김. 다시 연결하는 중" : `서버 오류 (${code}). 다시 시도하는 중`, true);
   timer = setTimeout(poll, Math.max(0, POLL_MS - (Date.now() - started)));
+}
+
+// ---- 기록 (web 5.1) ----
+// 규약 C GET /api/log (선택): [{"t": 초, "msg": "..."}], 오래된 것부터. 없는 서버(404)면 칸을 숨긴다.
+let logAt = 0;
+let logShown = "";
+
+async function loadLog(mine) {
+  logAt = Date.now();
+  let events = null;
+  let code = null;
+  try {
+    const r = await fetch("/api/log", {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      cache: "no-store",
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    code = r.status;
+    if (r.ok) events = await r.json();
+  } catch { /* 다음 차례에 다시 부른다 */ }
+  if (mine !== round) return;
+  document.querySelector(".events").hidden = code === 404;
+  if (!Array.isArray(events)) return;
+  const rows = events.slice(-LOG_ROWS).reverse();
+  const key = JSON.stringify(rows);
+  if (key === logShown) return;      // 바뀌었을 때만 다시 그린다
+  logShown = key;
+  const list = $("events");
+  list.replaceChildren(...(rows.length ? rows : [null]).map((e) => {
+    const li = document.createElement("li");
+    if (!e) li.textContent = "기록 없음";
+    else {
+      const time = document.createElement("time");
+      time.textContent = new Date(e.t * 1000).toTimeString().slice(0, 8);   // 서버가 기록한 시각, 시:분:초
+      li.append(time, ` ${e.msg}`);
+    }
+    return li;
+  }));
 }
 
 $("login").addEventListener("submit", (e) => {

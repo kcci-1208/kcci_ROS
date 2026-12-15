@@ -68,11 +68,21 @@ def schedule_lines(today: datetime) -> list:
     """docs/schedule.md에서 오늘 행을 찾아 열 제목과 짝지어 돌려준다."""
     key = today.strftime("%m/%d")
     header = None
+    lines = None
+    # 개인 PC에서 돌릴 때는 작업 브랜치가 뒤처질 수 있어 origin/dev 의 일정표를 먼저 쓴다.
     try:
-        with open("docs/schedule.md", encoding="utf-8") as f:
-            lines = f.read().splitlines()
-    except OSError:
-        return ["일정표를 읽지 못했습니다."]
+        shown = subprocess.run(
+            ["git", "show", "origin/dev:docs/schedule.md"],
+            capture_output=True, check=True, timeout=30)
+        lines = shown.stdout.decode("utf-8").splitlines()
+    except (OSError, subprocess.SubprocessError):
+        lines = None
+    if lines is None:
+        try:
+            with open("docs/schedule.md", encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return ["일정표를 읽지 못했습니다."]
     for line in lines:
         if line.startswith("| 날짜"):
             header = [c.strip() for c in line.strip().strip("|").split("|")]

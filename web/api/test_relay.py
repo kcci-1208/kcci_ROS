@@ -47,6 +47,7 @@ class FakeJudge:
         for t in self.tasks:
             t.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
+        await self.ws.close()       # 닫지 않으면 aiohttp가 Unclosed connection 경고를 낸다
         await self.session.close()
 
     async def send(self, body: dict):

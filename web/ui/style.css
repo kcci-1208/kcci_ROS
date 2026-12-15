@@ -92,3 +92,9 @@ dl div { display: flex; justify-content: space-between; gap: 16px; padding: 6px 
 dt { color: var(--muted); }
 dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 dd.lost { padding: 0 8px; border-radius: 4px; background: var(--stop); color: #fff; font-weight: 700; }
+
+.events { grid-column: 1 / -1; }
+.events small { font-size: 14px; font-weight: 400; color: var(--muted); }
+.events ol { margin: 0; padding: 0; list-style: none; max-height: 16em; overflow-y: auto; }
+.events li { padding: 4px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.events time { margin-right: 8px; color: var(--muted); font-variant-numeric: tabular-nums; }

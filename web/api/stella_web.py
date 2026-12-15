@@ -28,7 +28,7 @@ from aiohttp import web
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from events import EventLog  # noqa: E402
 from relay import Relay  # noqa: E402
-from robot_link import RobotLink, RobotUnavailable  # noqa: E402
+from robot_link import SCAN_TOPIC, RobotLink, RobotUnavailable  # noqa: E402
 
 log = logging.getLogger("stella_web")
 
@@ -81,7 +81,7 @@ def build_status(link: RobotLink, relay: Optional[Relay] = None) -> dict:
             "pi1_pi2": relay.link_state() if relay else "none",
         },
         "sensors": {
-            "scan": link.sensor_state("/scan"),
+            "scan": link.sensor_state(SCAN_TOPIC),
             "odom": link.sensor_state("/odom"),
             "camera": "none",  # 영상은 pi-hub 4.8·4.9
         },
@@ -219,7 +219,7 @@ def main() -> None:
     ap.add_argument("--robot-url", default="ws://127.0.0.1:9090",
                     help="[미정] 로봇 rosbridge 주소 (기본: 가짜 로봇)")
     ap.add_argument("--stale", type=float, default=1.0,
-                    help="[제안] /odom 등이 이 시간(초) 동안 안 오면 lost (/scan은 규약 A의 0.5초)")
+                    help="[제안] /odom 등이 이 시간(초) 동안 안 오면 lost (스캔은 규약 A의 0.5초)")
     ap.add_argument("--estop-timeout", type=float, default=1.0,
                     help="[제안] 로봇이 비상정지에 이 시간(초) 안에 답하지 않으면 503")
     ap.add_argument("--judge-host", default="127.0.0.1",

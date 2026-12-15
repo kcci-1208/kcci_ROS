@@ -44,7 +44,7 @@
 
 | 이름 | 타입 | 방향 | 주기 |
 |---|---|---|---|
-| `/scan` | `sensor_msgs/LaserScan` | 로봇 → 서버 | 10 Hz (구독 시 `throttle_rate` 100 ms) `[결정: 그대로 / 줄여서]` |
+| `/scan_reliable` (12/15 `/scan`에서 변경, `docs/interfaces.md` §2) | `sensor_msgs/LaserScan` | 로봇 → 서버 | 10 Hz (구독 시 `throttle_rate` 100 ms) `[결정: 그대로 / 줄여서]` |
 | `/odom` | `nav_msgs/Odometry` | 로봇 → 서버 | 10 Hz로 줄여 구독 |
 | `/safety_state` | `std_msgs/String` (JSON) | 로봇 → 서버 | 10 Hz |
 | `/cmd_vel_auto` | `geometry_msgs/Twist` | 서버 → 로봇 | 10 Hz, 정지 중에도 0을 계속 보냄 |
@@ -77,7 +77,7 @@ ROS 표준을 따른다: 거리 m, 속도 m/s, 각속도 rad/s. 앞이 +x, 왼�
 |---|---|---|
 | `/cmd_vel_auto`가 0.5초 동안 안 옴 (원본) | 0 속도 발행, `mode`=`timeout` | – |
 | rosbridge 연결 끊김 | 위와 같음(명령이 끊기므로) | 판단에 `robot_ok`=`false`, 화면에 "로봇 끊김", 1초마다 재접속 |
-| `/scan`이 0.5초 동안 안 옴 | – | 판단에 `robot_ok`=`false` |
+| `/scan_reliable`이 0.5초 동안 안 옴 | – | 판단에 `robot_ok`=`false` |
 | 영상 끊김 | – | 판단에 `frame` 없음. 판단은 사람 여부를 "모름"으로 처리 |
 
 ### A-6. 안전

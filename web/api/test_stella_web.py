@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "tools" / "mock_robot"))
 import mock_robot as mr  # noqa: E402
-from robot_link import RobotLink  # noqa: E402
+from robot_link import SCAN_TOPIC, RobotLink  # noqa: E402
 from stella_web import create_app  # noqa: E402
 
 STALE = 0.3
@@ -172,7 +172,7 @@ class StatusTest(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(lambda s: s["links"]["pi1_robot"] == "ok" and s["sensors"]["odom"] == "ok")
         self.robot.on_estop(True)
         on_text = self.link._on_text
-        self.link._on_text = lambda d: None if '"/scan"' in d else on_text(d)
+        self.link._on_text = lambda d: None if f'"{SCAN_TOPIC}"' in d else on_text(d)
         t = time.monotonic()
         s = await self.wait_for(lambda s: s["links"]["pi1_robot"] == "lost")
         self.assertTrue(0.3 <= time.monotonic() - t <= 0.8)

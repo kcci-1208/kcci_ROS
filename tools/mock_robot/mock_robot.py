@@ -4,13 +4,14 @@
 서버(파이1) 코드를 로봇 없이 개발·시험하기 위한 도구다. rosbridge v2 프로토콜 중
 규약 A(docs/interfaces.md §2, v0.1 초안)에 필요한 부분만 구현한다.
 
-- 로봇 -> 서버: /odom, /safety_state (구독하면 기본 10 Hz로 발행), /scan (기본 7.6 Hz, 12/12 실측)
+- 로봇 -> 서버: /odom, /safety_state (구독하면 기본 10 Hz로 발행), /scan_reliable (기본 7.6 Hz, 12/12 실측)
+  실제 로봇은 라이다 /scan을 scan_relay가 /scan_reliable로 다시 내고 서버는 그것만 받는다(12/15).
 - 서버 -> 로봇: /cmd_vel_auto 토픽, /estop 서비스 (받은 내용을 기록)
 
 [제안] 시뮬레이션 (기본 켜짐, --no-sim 으로 끔)
 - /safety_state 의 mode: boot -> ok, 명령이 끊기면 timeout,
   /estop true 를 받으면 estop (false 가 올 때까지 명령 무시)
-- 받은 속도로 /odom 위치를 적분하고, 가상 복도 벽까지의 거리로 /scan 을 만든다.
+- 받은 속도로 /odom 위치를 적분하고, 가상 복도 벽까지의 거리로 /scan_reliable 을 만든다.
 
 [미정] 값은 모두 실행 옵션으로 바꿀 수 있다. 자세한 내용은 같은 폴더의 README.md.
 """
@@ -28,7 +29,7 @@ from typing import Any, Optional
 
 import websockets
 
-SCAN_TOPIC = "/scan"
+SCAN_TOPIC = "/scan_reliable"  # 규약 A: 서버가 받는 스캔 (로봇 scan_relay가 /scan을 다시 발행)
 ODOM_TOPIC = "/odom"
 SAFETY_TOPIC = "/safety_state"
 CMD_TOPIC = "/cmd_vel_auto"
@@ -51,11 +52,11 @@ class Config:
     port: int = 9090             # [제안] rosbridge 기본 포트. 실제 포트는 규약 A [결정 필요]
     rate_hz: float = 10.0        # 규약 A 초안: 10 Hz
     scan_rate_hz: float = 7.6    # 로봇 실측 (docs/baseline.md §1). 라이다가 10 Hz보다 느리다
-    scan_gap: Optional[tuple[float, float]] = None  # (주기, 길이) 초. 실측된 /scan 끊김 흉내
+    scan_gap: Optional[tuple[float, float]] = None  # (주기, 길이) 초. 실측된 스캔 끊김 흉내
     cmd_timeout_s: float = 0.5   # 원본 stella_safety timeout_s
     max_linear: float = 0.2      # [미정] 0.2 m/s 제안
     max_angular: float = 1.5     # 원본 max_angular
-    scan_points: int = 360       # [미정] /scan 을 줄여 보낼지 결정 필요
+    scan_points: int = 360       # [미정] 스캔을 줄여 보낼지 결정 필요
     range_min: float = 0.12      # [미정] 라이다 실측 전
     range_max: float = 8.0       # [미정] 라이다 실측 전
     front_wall_m: float = 2.0    # [제안] 가상 복도: 시작 위치에서 앞 벽까지
@@ -426,9 +427,9 @@ def parse_args(argv: Optional[list[str]] = None) -> tuple[Config, Optional[Path]
     p.add_argument("--host", default=d.host, help="기다릴 주소 (다른 장치에서 접속하려면 0.0.0.0)")
     p.add_argument("--port", type=int, default=d.port)
     p.add_argument("--rate", type=float, default=d.rate_hz, help="/odom·/safety_state 발행 주기 Hz")
-    p.add_argument("--scan-rate", type=float, default=d.scan_rate_hz, help="/scan 발행 주기 Hz (실측 7.6)")
+    p.add_argument("--scan-rate", type=float, default=d.scan_rate_hz, help="/scan_reliable 발행 주기 Hz (실측 7.6)")
     p.add_argument("--scan-gap", type=scan_gap, metavar="주기:길이",
-                   help="/scan 끊김 흉내(초). 예: 60:7 은 60초마다 7초 끊김 (실측: 몇 분에 한 번 약 7초)")
+                   help="/scan_reliable 끊김 흉내(초). 예: 60:7 은 60초마다 7초 끊김 (실측: 몇 분에 한 번 약 7초)")
     p.add_argument("--cmd-timeout", type=float, default=d.cmd_timeout_s)
     p.add_argument("--max-linear", type=float, default=d.max_linear)
     p.add_argument("--max-angular", type=float, default=d.max_angular)

@@ -83,7 +83,7 @@ class Relay:
     port: int = 8765            # [제안] 판단 클라이언트(hub/judge_client.py)의 기본값과 같음
     version: str = "B-0.2"
     max_v: float = 0.15         # [결정 필요] 규약 B-3 v 상한
-    browser_timeout_s: float = 2.0      # 규약 C-1: 브라우저 요청이 이만큼 없으면 자동 모드 끔
+    browser_timeout_s: float = 2.0      # 규약 C-1.0 규칙: 브라우저 요청이 이만큼 없으면 자동 모드 끔
     auto: bool = False
     state: Optional[dict] = None        # 판단이 보낸 마지막 `state`. 화면에는 auto_status()로 보낸다
     ever_connected: bool = False
@@ -130,7 +130,7 @@ class Relay:
 
     # ---- 자동 모드 ----
     def start_block(self) -> Optional[str]:
-        """자동 모드를 켤 수 없는 이유. 켤 수 있으면 None (규약 C-3의 409)."""
+        """자동 모드를 켤 수 없는 이유. 켤 수 있으면 None (규약 C-1.0 오류 응답의 409)."""
         if self.link.link_state() != "ok":
             return "robot_lost"
         mode = self.link.safety() if self.link.fresh("/safety_state") else None
@@ -177,7 +177,7 @@ class Relay:
         return ws is not None and await self._send(ws, {"type": "enable", "on": False})
 
     def browser_seen(self) -> None:
-        """브라우저의 `GET /api/status`가 왔다. 어느 브라우저인지는 구분하지 않는다 (규약 C-1)."""
+        """브라우저의 `GET /api/status`가 왔다. 어느 브라우저인지는 구분하지 않는다 (규약 C-1.0 알려진 한계)."""
         self._browser_t = time.monotonic()
 
     def _must_stop(self) -> Optional[str]:

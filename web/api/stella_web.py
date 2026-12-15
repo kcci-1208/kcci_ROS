@@ -26,6 +26,7 @@ from typing import Optional
 from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from events import EventLog  # noqa: E402
 from relay import Relay  # noqa: E402
 from robot_link import RobotLink, RobotUnavailable  # noqa: E402
 
@@ -34,6 +35,7 @@ log = logging.getLogger("stella_web")
 LINK_KEY = web.AppKey("robot_link", RobotLink)
 RELAY_KEY = web.AppKey("relay", Relay)
 ESTOP_TIMEOUT_KEY = web.AppKey("estop_timeout", float)
+EVENTS_KEY = web.AppKey("events", EventLog)
 ESTOP_SERVICE = "/estop"  # 규약 A: std_srvs/SetBool
 UI_DIR = Path(__file__).resolve().parents[1] / "ui"
 TOKEN_ENV = "STELLA_WEB_TOKEN"  # [제안] 환경 변수 이름
@@ -106,6 +108,11 @@ async def get_status(request: web.Request) -> web.Response:
     return web.json_response(build_status(request.app[LINK_KEY], relay))
 
 
+async def get_log(request: web.Request) -> web.Response:
+    """규약 C `GET /api/log` (선택, web 5.1): 최근 이벤트 `[{"t":…,"msg":"…"}]`, 오래된 것부터."""
+    return web.json_response(request.app[EVENTS_KEY].items())
+
+
 async def read_flag(request: web.Request, key: str) -> Optional[bool]:
     """요청 본문 `{"<key>": true|false}`의 값. 형식이 틀리면 None."""
     try:
@@ -176,6 +183,7 @@ def create_app(link: RobotLink, token: Optional[str], estop_timeout_s: float = 1
     app = web.Application(middlewares=[auth_middleware(token)] if token else [])
     app[LINK_KEY] = link
     app[ESTOP_TIMEOUT_KEY] = estop_timeout_s
+    app[EVENTS_KEY] = events = EventLog()
     if relay:
         app[RELAY_KEY] = relay
     app.on_response_prepare.append(ui_headers)
@@ -184,8 +192,10 @@ def create_app(link: RobotLink, token: Optional[str], estop_timeout_s: float = 1
     app.router.add_get("/api/status", get_status)
     app.router.add_post("/api/auto", post_auto)
     app.router.add_post("/api/estop", post_estop)
+    app.router.add_get("/api/log", get_log)
 
     async def lifecycle(app: web.Application):
+        events.attach()
         await link.start()
         try:
             if relay:
@@ -195,6 +205,7 @@ def create_app(link: RobotLink, token: Optional[str], estop_timeout_s: float = 1
                 await relay.stop()      # 로봇 연결이 살아 있을 때 0을 보내고 닫는다
         finally:
             await link.stop()
+            events.detach()
 
     app.cleanup_ctx.append(lifecycle)
     return app

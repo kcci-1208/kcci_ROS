@@ -20,7 +20,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "tools" / "mock_robot"))
 import mock_robot as mr  # noqa: E402
 from relay import Relay, scan_to_b  # noqa: E402
-from robot_link import RobotLink, RobotUnavailable  # noqa: E402
+from robot_link import SCAN_TOPIC, RobotLink, RobotUnavailable  # noqa: E402
 from stella_web import create_app  # noqa: E402
 
 
@@ -87,7 +87,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         self.client = TestClient(TestServer(create_app(self.link, None, relay=self.relay)))
         await self.client.start_server()
         self.url = f"ws://127.0.0.1:{self.relay.port}/"
-        await self.until(lambda: self.link.fresh("/scan") and self.cmds)
+        await self.until(lambda: self.link.fresh(SCAN_TOPIC) and self.cmds)
 
     async def asyncTearDown(self):
         await self.client.close()
@@ -235,7 +235,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         async with FakeJudge(self.url) as j:
             await self.until(lambda: j.of("sensor") and j.of("sensor")[-1]["robot_ok"])
             on_text = self.link._on_text
-            self.link._on_text = lambda d: None if '"/scan"' in d else on_text(d)
+            self.link._on_text = lambda d: None if f'"{SCAN_TOPIC}"' in d else on_text(d)
             t = time.monotonic()
             await self.until(lambda: not j.of("sensor")[-1]["robot_ok"])
             self.assertTrue(0.3 <= time.monotonic() - t <= 0.8)
@@ -493,7 +493,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             await self.auto(True)
             await self.until(self.moving)
             on_text = self.link._on_text
-            self.link._on_text = lambda d: None if '"/scan"' in d else on_text(d)
+            self.link._on_text = lambda d: None if f'"{SCAN_TOPIC}"' in d else on_text(d)
             t = time.monotonic()
             await self.until(lambda: not self.moving())
             self.assertLess(time.monotonic() - t, 0.8)

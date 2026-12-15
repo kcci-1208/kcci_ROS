@@ -138,10 +138,21 @@ class SafetyCore:
             blocked = True
         return Output(v, w, MODE_OK, age, blocked)
 
+    def scan_age(self, now: float) -> Optional[float]:
+        """마지막 `/scan` 이후 초. 한 번도 받지 못했으면 None."""
+        if self._last_scan_t is None:
+            return None
+        return max(0.0, now - self._last_scan_t)
+
+    def scan_stale(self, now: float) -> bool:
+        """`/scan` 이 끊겼는가 (한 번도 받지 못한 부팅 직후 포함). 끊기면 전진을 막는다."""
+        age = self.scan_age(now)
+        return age is None or age > self.params.scan_timeout_s
+
     def _forward_unsafe(self, now: float) -> bool:
         """전진하면 안 되는 상태인가: 스캔이 끊겼거나, 전방이 가깝다."""
         p = self.params
-        if self._last_scan_t is None or now - self._last_scan_t > p.scan_timeout_s:
+        if self.scan_stale(now):
             return True       # 앞을 모르므로 막는다 (부팅 직후 스캔이 오기 전도 포함)
         if self._front_m is not None and self._front_m < p.front_stop_m:
             return True

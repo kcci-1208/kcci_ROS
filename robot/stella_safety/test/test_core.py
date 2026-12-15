@@ -209,6 +209,50 @@ class ProximityTest(unittest.TestCase):
         core.on_cmd(0.1, 0.0, now=7.0)
         self.assertAlmostEqual(core.step(now=7.05).v, 0.1)
 
+    def test_scan_age_and_stale(self):
+        core = SafetyCore(Params(scan_timeout_s=2.0))
+        self.assertIsNone(core.scan_age(now=0.0))        # 한 번도 못 받음
+        self.assertTrue(core.scan_stale(now=0.0))        # 부팅 직후도 끊긴 것으로 본다
+        core.on_scan(5.0, now=1.0)
+        self.assertAlmostEqual(core.scan_age(now=2.5), 1.5)
+        self.assertFalse(core.scan_stale(now=2.5))
+        self.assertFalse(core.scan_stale(now=3.0))       # 정확히 2초는 아직 끊긴 것이 아님
+        self.assertTrue(core.scan_stale(now=3.01))
+
+    def test_repeated_short_gaps_like_lidar_dropouts(self):
+        """실측 패턴: 라이다가 약 7초 멈췄다 스스로 돌아오는 일이 반복돼도, 멈춘 동안만 전진을 막고
+        돌아오면 바로 전진을 허용한다. 끊기는 동안 후진·회전은 막지 않는다."""
+        core = SafetyCore(Params(scan_timeout_s=2.0))
+        t = 0.0
+        for gap_start in (10.0, 100.0, 190.0):           # 세 번 끊김
+            # 끊기기 직전까지 0.13초 간격으로 스캔
+            while t < gap_start:
+                core.on_scan(5.0, now=t)
+                t += 0.13
+            core.on_cmd(0.1, 0.0, now=gap_start + 3.0)    # 끊긴 지 3초: 전진 막힘
+            self.assertEqual(core.step(now=gap_start + 3.05).v, 0.0)
+            core.on_cmd(-0.1, 0.4, now=gap_start + 3.1)   # 후진과 회전은 허용
+            out = core.step(now=gap_start + 3.15)
+            self.assertAlmostEqual(out.v, -0.1)
+            self.assertAlmostEqual(out.w, 0.4)
+            self.assertEqual(out.mode, 'ok')
+            t = gap_start + 7.0                           # 약 7초 뒤 복구
+            core.on_scan(5.0, now=t)
+            core.on_cmd(0.1, 0.0, now=t)
+            self.assertAlmostEqual(core.step(now=t + 0.05).v, 0.1)
+
+    def test_no_recovery_keeps_blocking_forward_only(self):
+        """복구하지 못하는 끊김(실측에서 2회)이 길게 이어져도 정지(estop)로 바뀌지 않고, 전진만 막힌다."""
+        core = SafetyCore(Params(scan_timeout_s=2.0))
+        core.on_scan(5.0, now=0.0)
+        for t in (5.0, 60.0, 600.0):
+            core.on_cmd(0.1, 0.2, now=t)
+            out = core.step(now=t + 0.05)
+            self.assertEqual(out.v, 0.0)
+            self.assertAlmostEqual(out.w, 0.2)
+            self.assertEqual(out.mode, 'ok')
+            self.assertTrue(out.blocked_forward)
+
 
 class FrontMinDistanceTest(unittest.TestCase):
     INC = math.radians(10)       # 10도 간격, -180 ~ 170 도 (36개)

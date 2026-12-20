@@ -14,6 +14,24 @@ STELLA N2 로봇의 안전 노드(ROS2 Humble·Foxy, ament_python). **`/cmd_vel`
 출력: `/cmd_vel` 20 Hz(정지 중에도 0을 계속), `/safety_state` 10 Hz(JSON: `mode`, `v`, `w`, `last_cmd_age`).
 부팅 직후에는 명령이 올 때까지 0을 내보낸다(`boot`).
 
+## `lidar_watchdog` (라이다 감시)
+`/scan`이 **15초 넘게** 없으면 라이다를 되살린다. 약 7초 끊겼다가 스스로 복구하는 경우에는 아무것도 하지 않는다. 모터·AHRS·안전 노드는 건드리지 않고 새 토픽·메시지도 만들지 않는다.
+1. 처음에는 `ydlidar_node`만 끄고 같은 설정으로 다시 켠다.
+2. 그래도 `/scan`이 안 돌아오면 다음 시도부터 라이다가 꽂힌 USB 허브 포트의 전원을 `sudo -n uhubctl`로 5초 껐다 켠 뒤 노드를 다시 켠다.
+3. 실패가 이어지면 20초, 40초, 80초, … 최대 300초로 시도 간격을 늘린다. 부팅 후 30초 안에 `/scan`이 한 번도 안 오면 같은 방식으로 시작한다.
+```
+ros2 launch stella_safety lidar_watchdog.launch.py
+```
+- 판단은 `stella_safety/watchdog_core.py`(ROS 없이 시험), 조치는 `lidar_watchdog.py`. 파라미터는 `no_scan_s`, `power_cycle`, `hub`, `hub_port`, `off_s` 등.
+- **전원 껐다 켜기에는 로봇에 sudo 규칙이 한 번 필요하다**(없으면 실패를 기록하고 노드 재시작만 한다). 이 로봇의 라이다는 허브 `1-1`의 포트 1에 있다(`sudo uhubctl`로 확인). 허브 번호는 USB 장치 구성이 바뀌면 달라질 수 있다.
+  ```
+  echo 'odroid ALL=(root) NOPASSWD: /usr/sbin/uhubctl -l 1-1 -p 1 -a cycle -d 5' | sudo tee /etc/sudoers.d/stella-uhubctl
+  sudo chmod 440 /etc/sudoers.d/stella-uhubctl
+  sudo visudo -c -f /etc/sudoers.d/stella-uhubctl     # parsed OK 가 나와야 한다
+  ```
+- **확인한 것(12/20, 로봇)**: (1) 복구 불가 상태(`health ffffffff`)에서 노드 재시작은 소용없었고, 포트 전원을 손으로 껐다 켜자(1회) 라이다가 `health good`로 돌아왔다. (2) 감시 시험 2회씩: 노드를 죽이면 약 15초 뒤 재시작해 `/scan`이 돌아왔고(18초 안), `power_cycle_after=0`으로 두면 전원을 껐다 켜고 재시작해 돌아왔다(36~42초, 새로 띄운 감시의 시작 대기 30초 포함).
+- **미검증**: 라이다가 실제로 복구 불가 상태에 빠졌을 때 감시가 자동으로 푸는 것(위 시험은 정상 라이다를 일부러 죽인 것). 전원 껐다 켜기가 항상 통하는지(수동 1회). 끊김이 잦은 상태에서의 장시간 동작.
+
 ## `scan_relay` (`/scan` → `/scan_reliable`)
 Foxy의 rosbridge(1.1.2)는 토픽을 `RELIABLE`로 구독해서 라이다가 `BEST_EFFORT`로 내는 `/scan`을 받지 못한다(12/15 실측). `scan_relay`가 `/scan`을 내용 그대로 `RELIABLE` `/scan_reliable`로 다시 발행하고, 서버는 이 토픽을 rosbridge로 받는다 `[제안, 규약 A 변경 승인 필요]`. 안전 노드는 원본 `/scan`을 그대로 쓰므로 영향이 없다.
 ```

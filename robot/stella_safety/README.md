@@ -14,6 +14,15 @@ STELLA N2 로봇의 안전 노드(ROS2 Humble·Foxy, ament_python). **`/cmd_vel`
 출력: `/cmd_vel` 20 Hz(정지 중에도 0을 계속), `/safety_state` 10 Hz(JSON: `mode`, `v`, `w`, `last_cmd_age`).
 부팅 직후에는 명령이 올 때까지 0을 내보낸다(`boot`).
 
+## `lidar_watchdog` (라이다 노드 감시)
+`/scan`이 **15초 넘게** 없으면 `ydlidar_node`만 끄고 같은 설정으로 다시 켠 뒤 lifecycle `configure`·`activate`를 보낸다. 모터·AHRS·안전 노드는 건드리지 않고 새 토픽·메시지도 만들지 않는다. 라이다가 약 7초 끊겼다가 스스로 복구하는 경우에는 아무것도 하지 않는다. 부팅 후 30초 안에 `/scan`이 한 번도 안 오면(라이다 노드가 초기화에 실패하고 종료한 경우) 같은 방식으로 다시 켠다. 실패가 이어지면 20초, 40초, 80초, … 최대 300초로 간격을 늘린다.
+```
+ros2 launch stella_safety lidar_watchdog.launch.py
+```
+- 판단 로직은 `stella_safety/watchdog_core.py`(ROS 없이 시험), 조치는 `lidar_watchdog.py`.
+- **한계(12/20 실측)**: 라이다 본체가 응답하지 않는 상태(`health code ffffffff`)에서는 노드를 다시 켜도 초기화에 실패한다. 이 감시는 그 경우를 풀지 못하고 기록만 남긴다(전원을 껐다 켜야 하는 것으로 보인다). **복구를 성공시킨 시험은 아직 없다**(미검증).
+- USB 리셋(`usb_reset: true`)은 `/dev/bus/usb`에 쓰기 권한이 있을 때만 쓴다. 기본은 꺼짐이고, 이 로봇은 권한이 없다.
+
 ## `scan_relay` (`/scan` → `/scan_reliable`)
 Foxy의 rosbridge(1.1.2)는 토픽을 `RELIABLE`로 구독해서 라이다가 `BEST_EFFORT`로 내는 `/scan`을 받지 못한다(12/15 실측). `scan_relay`가 `/scan`을 내용 그대로 `RELIABLE` `/scan_reliable`로 다시 발행하고, 서버는 이 토픽을 rosbridge로 받는다 `[제안, 규약 A 변경 승인 필요]`. 안전 노드는 원본 `/scan`을 그대로 쓰므로 영향이 없다.
 ```

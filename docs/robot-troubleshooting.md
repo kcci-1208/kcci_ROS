@@ -167,3 +167,11 @@ SSH가 끊기면서 `ros2 launch`는 죽었는데 노드가 남은 채로 bringu
 - 확인: `ps -eo pid,etime,pcpu,args | grep -E "[s]tella_md_node|[r]osbridge_websocket|[y]dlidar_node"`가 한 줄씩이어야 한다.
 - 정리: 로봇에서 `~/clean_restart.sh`(모든 관련 노드를 끄고 한 벌씩 다시 시작), 부팅 직후에는 `~/start_all.sh`(이미 떠 있으면 시작하지 않고 멈춘다). 두 스크립트는 로봇의 홈에만 있고 저장소에는 없다.
 - 주의: `ssh 로봇 'pkill -f 패턴'`은 명령 문자열 자체가 패턴에 걸려 SSH 세션을 끊을 수 있다. `pkill -f "[r]obot.launch"`처럼 대괄호를 쓰거나 스크립트 파일로 실행한다. `SIGINT`는 `setsid nohup`으로 띄운 프로세스에는 먹히지 않아 `SIGTERM`을 썼다. launch를 끄면 자식 노드가 남을 수 있어 노드를 따로 확인한다.
+
+## 12/20 복구하지 못하는 끊김과 감시 노드
+
+- **복구 불가 상태에서 노드만 다시 켜도 풀리지 않았다(12/20, 1회).** `Failed to get scan`이 약 4분 이어진 상태에서 `ydlidar_node` 하나만 끄고 같은 설정으로 다시 켰더니 `cannot retrieve Yd Lidar health code: ffffffff`, `get Device Information Error`, `Error initializing YDLIDAR check status`로 초기화에 실패했다. 라이다 본체가 응답하지 않는 상태로 보이고, 소프트웨어 재시작으로는 풀리지 않았다.
+- 같은 날 끊김 7번의 시작 간격은 132, 21, 85, 52, 47, 16초로 불규칙했고, 스스로 복구한 끊김의 길이는 6.9~7.0초로 거의 같았다. 일정한 주기는 보이지 않는다.
+- 이날 `stella_md_node`가 CPU 약 200%, `stella_ahrs_node`가 약 140%를 썼지만(idle 0%), 12/12에 모터·AHRS를 끄고 CPU가 한가한 상태에서도 같은 끊김이 재현돼 원인으로 보지 않는다. 다만 타임아웃 정지 지연(0.52~0.56초)에는 관련이 있을 수 있어 따로 본다.
+- `robot/stella_safety`에 `lidar_watchdog`를 추가했다(`robot/stella_safety/README.md`). 노드를 다시 켜는 것까지만 하며, 위 `ffffffff` 상태는 풀지 못한다. 단위 테스트(PC)와 로봇에서 "복구 불가 상태에서 재시도와 간격 늘리기"만 확인했고 **복구가 성공하는 경우는 아직 시험하지 못했다.**
+- 로봇의 USB 장치 노드(`/dev/bus/usb/001/003`)는 root 소유라서 이 계정으로는 `usbreset`을 쓸 수 없다. 전원이 있는 허브나 어댑터 보조 전원은 쓸 수 없는 구성이라 시험하지 못했다(사용자 확인). 5핀 케이블 재체결은 아직 하지 않았다.

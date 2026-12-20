@@ -39,6 +39,7 @@ class SafetyNode(Node):
         self.declare_parameter('front_stop_m', defaults.front_stop_m)
         self.declare_parameter('front_half_angle_deg', defaults.front_half_angle_deg)
         self.declare_parameter('scan_timeout_s', defaults.scan_timeout_s)
+        self.declare_parameter('near_hold_s', defaults.near_hold_s)
 
         self._core = SafetyCore(self._read_params())
         self._last_out = None
@@ -55,10 +56,11 @@ class SafetyNode(Node):
         self.create_timer(1.0 / STATE_HZ, self._publish_state)
         self.get_logger().info(
             'stella_safety 시작: timeout=%.2fs max_linear=%.2f max_angular=%.2f '
-            'proximity=%s front_stop=%.2fm scan_timeout=%.1fs'
+            'proximity=%s front_stop=%.2fm scan_timeout=%.1fs near_hold=%.1fs'
             % (self._core.params.timeout_s, self._core.params.max_linear,
                self._core.params.max_angular, self._core.params.proximity_enabled,
-               self._core.params.front_stop_m, self._core.params.scan_timeout_s))
+               self._core.params.front_stop_m, self._core.params.scan_timeout_s,
+               self._core.params.near_hold_s))
 
     # ---- 파라미터 -------------------------------------------------------
 
@@ -72,6 +74,7 @@ class SafetyNode(Node):
             front_stop_m=get('front_stop_m').value,
             front_half_angle_deg=get('front_half_angle_deg').value,
             scan_timeout_s=get('scan_timeout_s').value,
+            near_hold_s=get('near_hold_s').value,
         )
 
     @staticmethod

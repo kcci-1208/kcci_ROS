@@ -179,6 +179,69 @@ class ProximityTest(unittest.TestCase):
         core.on_cmd(0.1, 0.0, now=0.0)
         self.assertAlmostEqual(core.step(now=0.05).v, 0.1)
 
+    # ---- 가까웠다가 갑자기 측정 불가(None)가 되는 경우 (12/15 거치대 시험의 틈) ----
+
+    def test_front_becoming_none_right_after_near_keeps_forward_blocked(self):
+        core = make_core(front_stop_m=0.25, near_hold_s=2.0)
+        core.on_scan(0.20, now=0.0)                  # 가까움
+        core.on_scan(None, now=0.1)                  # 0.12 m보다 가까워져 라이다가 값을 못 냄
+        core.on_cmd(0.1, 0.3, now=0.1)
+        out = core.step(now=0.15)
+        self.assertEqual(out.v, 0.0)
+        self.assertTrue(out.blocked_forward)
+        self.assertAlmostEqual(out.w, 0.3)           # 회전은 허용
+
+    def test_reverse_is_allowed_while_near_hold(self):
+        core = make_core(near_hold_s=2.0)
+        core.on_scan(0.20, now=0.0)
+        core.on_scan(None, now=0.1)
+        core.on_cmd(-0.1, 0.0, now=0.1)
+        out = core.step(now=0.15)
+        self.assertAlmostEqual(out.v, -0.1)
+        self.assertFalse(out.blocked_forward)
+
+    def test_near_hold_expires(self):
+        core = make_core(near_hold_s=2.0)
+        core.on_scan(0.20, now=0.0)
+        for t in (0.1, 0.5, 1.0, 1.9, 2.0):          # 계속 None
+            core.on_scan(None, now=t)
+            core.on_cmd(0.1, 0.0, now=t)
+            self.assertEqual(core.step(now=t).v, 0.0, t)
+        core.on_scan(None, now=2.05)
+        core.on_cmd(0.1, 0.0, now=2.05)
+        self.assertAlmostEqual(core.step(now=2.05).v, 0.1)      # 2초 지나 풀림
+
+    def test_clear_reading_ends_near_hold(self):
+        core = make_core(front_stop_m=0.25, near_hold_s=2.0)
+        core.on_scan(0.20, now=0.0)
+        core.on_scan(0.60, now=0.2)                  # 물러남: 먼 값이 측정됨
+        core.on_scan(None, now=0.3)                  # 이후 None은 앞이 빈 것
+        core.on_cmd(0.1, 0.0, now=0.3)
+        self.assertAlmostEqual(core.step(now=0.35).v, 0.1)
+
+    def test_none_without_prior_near_is_still_clear(self):
+        core = make_core(near_hold_s=2.0)            # 처음부터 앞이 빔(예: 8 m 밖 복도)
+        core.on_scan(None, now=0.0)
+        core.on_cmd(0.1, 0.0, now=0.0)
+        self.assertAlmostEqual(core.step(now=0.05).v, 0.1)
+
+    def test_near_hold_can_be_disabled(self):
+        core = make_core(near_hold_s=0.0)
+        core.on_scan(0.20, now=0.0)
+        core.on_scan(None, now=0.1)
+        core.on_cmd(0.1, 0.0, now=0.1)
+        self.assertAlmostEqual(core.step(now=0.15).v, 0.1)
+
+    def test_flicker_near_none_near_stays_blocked(self):
+        # 12/15 기록: 0.12 m 근처에서 값이 있다 없다 하는 동안 전진이 다시 나가면 안 된다
+        core = make_core(front_stop_m=0.25, near_hold_s=2.0)
+        t = 0.0
+        for front in (0.14, None, 0.12, None, None, 0.14, None):
+            core.on_scan(front, now=t)
+            core.on_cmd(0.1, 0.0, now=t)
+            self.assertEqual(core.step(now=t + 0.01).v, 0.0, (t, front))
+            t += 0.13
+
     def test_proximity_can_be_disabled(self):
         core = make_core(proximity_enabled=False)
         core.on_scan(0.05, now=0.0)

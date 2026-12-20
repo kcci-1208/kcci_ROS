@@ -1,13 +1,13 @@
 """`/scan`이 오래 끊기면 라이다 노드만 다시 켜는 감시 노드.
 
 판단은 `watchdog_core.py`가 하고, 이 노드는 `/scan`을 받아 시각을 넘기고 결과대로 조치만 한다.
-  - restart: `ydlidar_node`만 끄고 같은 설정으로 다시 켠 뒤 lifecycle `configure`, `activate`를 보낸다.
-    모터·AHRS·안전 노드는 건드리지 않는다.
-  - usb_reset: `usbreset`으로 라이다의 USB 변환 칩을 리셋한 뒤 restart. 권한이 있을 때만(기본 꺼짐).
+  - restart: `ydlidar_node`만 끄고 같은 설정으로 다시 켠다(켜면 바로 스캔을 시작한다. 12/20 실측으로
+    lifecycle 전환은 필요하지 않았다). 모터·AHRS·안전 노드는 건드리지 않는다.
+  - power_cycle: 라이다가 꽂힌 USB 허브 포트의 전원을 `sudo -n uhubctl`로 껐다 켠 뒤 restart.
+    노드 재시작이 한 번 실패한 뒤부터 쓴다. 비밀번호 없는 sudo 규칙이 없으면 실패를 기록하고 restart만 한다.
 
-한계(12/20 실측): 라이다 본체가 응답하지 않는 상태(`health code ffffffff`)에서는 노드를 다시 켜도
-초기화에 실패한다. 이 감시는 그 경우를 풀지 못하고 기록만 남긴다. 부팅 때 라이다 노드가 초기화에 실패하고
-종료한 경우처럼 다시 켜면 되는 경우를 덮는 보조 장치다. 새 토픽·메시지·서비스를 만들지 않는다.
+12/20 실측: 라이다 본체가 응답하지 않는 상태(`health code ffffffff`)에서는 노드를 다시 켜도 초기화에 실패했고,
+포트 전원을 5초 껐다 켜자 풀렸다(수동 1회). 새 토픽·메시지·서비스를 만들지 않는다.
 """
 
 import os
@@ -24,7 +24,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
 
 from stella_safety.watchdog_core import (
-    ACTION_NONE, ACTION_USB_RESET, LidarWatchdog, WatchdogParams,
+    ACTION_NONE, ACTION_POWER_CYCLE, LidarWatchdog, WatchdogParams,
 )
 
 CHECK_HZ = 1.0
@@ -54,9 +54,11 @@ class LidarWatchdogNode(Node):
         self.declare_parameter('grace_s', d.grace_s)
         self.declare_parameter('retry_wait_s', d.retry_wait_s)
         self.declare_parameter('backoff_max_s', d.backoff_max_s)
-        self.declare_parameter('usb_reset_after', d.usb_reset_after)
-        self.declare_parameter('usb_reset', False)           # USB 리셋 권한이 있을 때만 켠다
-        self.declare_parameter('usb_id', '10c4:ea60')         # CP210x (라이다 USB 변환 칩)
+        self.declare_parameter('power_cycle_after', d.power_cycle_after)
+        self.declare_parameter('power_cycle', d.power_cycle_allowed)
+        self.declare_parameter('hub', '1-1')                  # uhubctl -l: 라이다(CP210x)가 꽂힌 허브 (12/20 로봇 기준)
+        self.declare_parameter('hub_port', '1')               # uhubctl -p: 그 허브의 포트
+        self.declare_parameter('off_s', 5)                    # 전원을 끈 채로 두는 시간
         self.declare_parameter('lidar_package', 'ydlidar')
         self.declare_parameter('lidar_exe', 'ydlidar_node')
         self.declare_parameter('lidar_node', '/ydlidar_node')
@@ -65,17 +67,17 @@ class LidarWatchdogNode(Node):
         self._params = WatchdogParams(
             no_scan_s=get('no_scan_s').value, grace_s=get('grace_s').value,
             retry_wait_s=get('retry_wait_s').value, backoff_max_s=get('backoff_max_s').value,
-            usb_reset_after=get('usb_reset_after').value,
-            usb_reset_allowed=get('usb_reset').value)
+            power_cycle_after=get('power_cycle_after').value,
+            power_cycle_allowed=get('power_cycle').value)
         self._core = LidarWatchdog(self._params, time.monotonic())
         self._busy = False
         self.create_subscription(LaserScan, '/scan', self._on_scan, qos_profile_sensor_data)
         self.create_timer(1.0 / CHECK_HZ, self._tick)
         self.get_logger().info(
             'lidar_watchdog 시작: %.0f초 넘게 /scan이 없으면 라이다 노드를 다시 켠다 '
-            '(시작 대기 %.0f초, 재시도 %.0f초부터 두 배씩 최대 %.0f초, USB 리셋 %s)'
+            '(시작 대기 %.0f초, 재시도 %.0f초부터 두 배씩 최대 %.0f초, 포트 전원 껐다 켜기 %s)'
             % (self._params.no_scan_s, self._params.grace_s, self._params.retry_wait_s,
-               self._params.backoff_max_s, '사용' if self._params.usb_reset_allowed else '안 씀'))
+               self._params.backoff_max_s, '사용' if self._params.power_cycle_allowed else '안 씀'))
 
     def _on_scan(self, _msg):
         if self._core.on_scan(time.monotonic()):
@@ -97,19 +99,30 @@ class LidarWatchdogNode(Node):
 
     def _act(self, action: str):
         try:
-            if action == ACTION_USB_RESET:
-                self._usb_reset()
+            if action == ACTION_POWER_CYCLE:
+                self._power_cycle()
             self._restart_lidar()
         except Exception as exc:                      # 감시가 죽지 않게 한다
             self.get_logger().error('조치 중 오류: %r' % (exc,))
         finally:
             self._busy = False
 
-    def _usb_reset(self):
-        usb_id = self.get_parameter('usb_id').value
-        r = subprocess.run(['usbreset', usb_id], capture_output=True, text=True, timeout=15)
-        self.get_logger().warn('usbreset %s: 종료코드 %d %s' % (usb_id, r.returncode, (r.stdout + r.stderr).strip()[:120]))
-        time.sleep(3.0)
+    def _power_cycle(self):
+        hub = self.get_parameter('hub').value
+        port = self.get_parameter('hub_port').value
+        off_s = str(self.get_parameter('off_s').value)
+        cmd = ['sudo', '-n', '/usr/sbin/uhubctl', '-l', hub, '-p', port, '-a', 'cycle', '-d', off_s]   # sudoers 규칙과 글자까지 같아야 한다
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.get_logger().error('포트 전원 껐다 켜기 실패: %r' % (exc,))
+            return
+        if r.returncode != 0:
+            self.get_logger().error('포트 전원 껐다 켜기 실패(종료코드 %d): %s. 비밀번호 없는 sudo 규칙이 필요하다'
+                                    % (r.returncode, (r.stderr or r.stdout).strip()[-100:]))
+            return
+        self.get_logger().warn('USB 포트 %s-%s 전원을 %s초 껐다 켰음' % (hub, port, off_s))
+        time.sleep(4.0)                                  # 장치가 다시 잡힐 때까지 기다린다
 
     def _restart_lidar(self):
         exe = self.get_parameter('lidar_exe').value
@@ -139,11 +152,8 @@ class LidarWatchdogNode(Node):
         if not find_pids(exe, os.getpid()):
             self.get_logger().error('라이다 노드가 시작 직후 종료됨(초기화 실패). 로그: %s' % log_path)
             return
-        for transition in ('configure', 'activate'):
-            r = subprocess.run(['ros2', 'lifecycle', 'set', node, transition],
-                               capture_output=True, text=True, timeout=20)
-            self.get_logger().info('lifecycle %s: %s' % (transition, (r.stdout + r.stderr).strip()[-80:]))
-            time.sleep(1.0)
+        self.get_logger().info('라이다 노드를 다시 켬(PID %s). /scan 이 돌아오는지는 위 로그로 확인한다'
+                               % (find_pids(exe, os.getpid()),))
 
 
 def main(args=None):

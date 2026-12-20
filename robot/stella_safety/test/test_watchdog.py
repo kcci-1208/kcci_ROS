@@ -1,7 +1,7 @@
 import unittest
 
 from stella_safety.watchdog_core import (
-    ACTION_NONE, ACTION_RESTART, ACTION_USB_RESET, LidarWatchdog, WatchdogParams,
+    ACTION_NONE, ACTION_POWER_CYCLE, ACTION_RESTART, LidarWatchdog, WatchdogParams,
 )
 
 
@@ -31,7 +31,7 @@ class WatchdogTest(unittest.TestCase):
         self.assertEqual(w.failed, 1)
 
     def test_waits_before_trying_again_and_backs_off(self):
-        w = make(no_scan_s=15.0, retry_wait_s=20.0, backoff_max_s=300.0)
+        w = make(no_scan_s=15.0, retry_wait_s=20.0, backoff_max_s=300.0, power_cycle_allowed=False)
         w.on_scan(0.0)
         self.assertEqual(w.step(15.0), ACTION_RESTART)      # 1번째
         self.assertEqual(w.step(34.9), ACTION_NONE)         # 20초 대기
@@ -42,7 +42,7 @@ class WatchdogTest(unittest.TestCase):
         self.assertEqual(w.step(155.0), ACTION_RESTART)
 
     def test_backoff_has_a_ceiling(self):
-        w = make(no_scan_s=1.0, retry_wait_s=100.0, backoff_max_s=300.0)
+        w = make(no_scan_s=1.0, retry_wait_s=100.0, backoff_max_s=300.0, power_cycle_allowed=False)
         w.on_scan(0.0)
         times = []
         t = 1.0
@@ -52,6 +52,15 @@ class WatchdogTest(unittest.TestCase):
             t += 1.0
         gaps = [b - a for a, b in zip(times, times[1:])]
         self.assertEqual(gaps, [100.0, 200.0, 300.0, 300.0, 300.0])   # 100, 200, 400 -> 상한 300
+
+    def test_very_long_outage_does_not_overflow(self):
+        w = make(no_scan_s=1.0, retry_wait_s=1.0, backoff_max_s=300.0)
+        w.on_scan(0.0)
+        t = 1.0
+        for _ in range(5000):                                # 오래 끊겨 실패가 아주 많이 쌓여도 계속 동작
+            w.step(t)
+            t += 400.0
+        self.assertGreater(w.failed, 1000)
 
     def test_recovery_resets_the_counter(self):
         w = make(no_scan_s=15.0)
@@ -69,26 +78,35 @@ class WatchdogTest(unittest.TestCase):
         self.assertEqual(w.step(129.0), ACTION_NONE)
         self.assertEqual(w.step(130.0), ACTION_RESTART)
 
-    def test_usb_reset_only_when_allowed_and_after_failures(self):
-        w = make(no_scan_s=1.0, retry_wait_s=1.0, usb_reset_after=2, usb_reset_allowed=True)
+    def test_power_cycle_after_restart_fails(self):
+        w = make(no_scan_s=1.0, retry_wait_s=1.0, power_cycle_after=1, power_cycle_allowed=True)
         w.on_scan(0.0)
         acts = []
         t = 1.0
-        for _ in range(40):
+        for _ in range(60):
             a = w.step(t)
             if a != ACTION_NONE:
                 acts.append(a)
             t += 1.0
-        self.assertEqual(acts[:2], [ACTION_RESTART, ACTION_RESTART])
-        self.assertEqual(acts[2], ACTION_USB_RESET)
+        self.assertEqual(acts[0], ACTION_RESTART)            # 먼저 값싼 노드 재시작
+        self.assertEqual(acts[1], ACTION_POWER_CYCLE)        # 안 되면 포트 전원 껐다 켜기
+        self.assertTrue(all(a == ACTION_POWER_CYCLE for a in acts[1:]))
 
-    def test_usb_reset_never_used_without_permission(self):
-        w = make(no_scan_s=1.0, retry_wait_s=1.0, usb_reset_after=0, usb_reset_allowed=False)
+    def test_power_cycle_never_used_when_not_allowed(self):
+        w = make(no_scan_s=1.0, retry_wait_s=1.0, power_cycle_after=0, power_cycle_allowed=False)
         w.on_scan(0.0)
         t = 1.0
         for _ in range(60):
-            self.assertNotEqual(w.step(t), ACTION_USB_RESET)
+            self.assertNotEqual(w.step(t), ACTION_POWER_CYCLE)
             t += 1.0
+
+    def test_power_cycle_waits_for_backoff_like_restart(self):
+        w = make(no_scan_s=15.0, retry_wait_s=20.0, power_cycle_after=1)
+        w.on_scan(0.0)
+        self.assertEqual(w.step(15.0), ACTION_RESTART)
+        self.assertEqual(w.step(34.9), ACTION_NONE)
+        self.assertEqual(w.step(35.0), ACTION_POWER_CYCLE)
+        self.assertEqual(w.step(74.9), ACTION_NONE)
 
 
 if __name__ == '__main__':

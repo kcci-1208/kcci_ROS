@@ -29,7 +29,7 @@ class Params:
     front_stop_m: float = 0.25      # 전방이 이 거리 안이면 전진을 막는다 (시험으로 확정)
     front_half_angle_deg: float = 30.0  # 정면 좌우 몇 도까지 전방으로 볼지
     scan_timeout_s: float = 2.0     # /scan 이 이 시간 안 오면 전방을 모르는 것으로 보고 전진을 막는다
-    near_hold_s: float = 2.0        # [제안] 가깝던 전방이 측정 불가(None)가 되면 마지막 근접 측정 뒤 이 시간 동안 전진을 막는다. 0이면 쓰지 않음
+    near_hold: bool = True          # [제안] 가깝던 전방이 측정 불가(None)가 되면, 0.25 m 이상 값이 다시 측정될 때까지 전진을 막는다
 
 
 @dataclass
@@ -92,7 +92,7 @@ class SafetyCore:
         self._last_cmd_t: Optional[float] = None
         self._front_m: Optional[float] = None
         self._last_scan_t: Optional[float] = None
-        self._last_near_t: Optional[float] = None   # 전방이 front_stop_m 안으로 측정된 마지막 시각 (먼 값이 측정되면 None)
+        self._near_pending = False   # 전방이 front_stop_m 안으로 측정된 뒤 아직 먼 값이 측정되지 않았는지
 
     # ---- 입력 ----------------------------------------------------------
 
@@ -112,7 +112,7 @@ class SafetyCore:
         if front_m is not None:
             # 라이다는 약 0.12 m보다 가까운 물체를 유효값으로 내지 않아 전방이 None이 된다.
             # 가까웠다가 갑자기 None이 된 것과 처음부터 빈 것을 구분하려고 마지막 근접 시각을 기억한다.
-            self._last_near_t = now if front_m < self.params.front_stop_m else None
+            self._near_pending = front_m < self.params.front_stop_m
 
     def set_estop(self, on: bool) -> None:
         """비상정지 발동(True) / 해제(False)."""
@@ -162,7 +162,6 @@ class SafetyCore:
             return True       # 앞을 모르므로 막는다 (부팅 직후 스캔이 오기 전도 포함)
         if self._front_m is not None and self._front_m < p.front_stop_m:
             return True
-        if (self._front_m is None and self._last_near_t is not None
-                and p.near_hold_s > 0.0 and now - self._last_near_t <= p.near_hold_s):
-            return True       # 가깝던 전방이 측정 불가로 바뀜: 너무 가까워 안 보이는 것일 수 있어 잠시 막는다
+        if self._front_m is None and self._near_pending and p.near_hold:
+            return True       # 가깝던 전방이 측정 불가로 바뀜: 너무 가까워 안 보이는 것일 수 있어, 먼 값이 다시 보일 때까지 막는다
         return False

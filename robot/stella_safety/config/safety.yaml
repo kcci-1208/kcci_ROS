@@ -8,4 +8,4 @@ stella_safety:
     front_stop_m: 0.25        # 전방이 이 거리 안이면 전진을 막음 (시험으로 확정)
     front_half_angle_deg: 30.0  # 정면 좌우 이 각도까지를 전방으로 봄
     scan_timeout_s: 2.0       # /scan 이 이 시간 안 오면 전진을 막음 (라이다 끊김 대비)
-    near_hold_s: 2.0          # [제안] 가깝던 전방이 측정 불가(None)가 되면 마지막 근접 뒤 이 시간 동안 전진을 막음 (0이면 쓰지 않음)
+    near_hold: true           # [제안] 가깝던 전방이 측정 불가(None)가 되면, 0.25 m 이상 값이 다시 측정될 때까지 전진을 막음 (false면 쓰지 않음)

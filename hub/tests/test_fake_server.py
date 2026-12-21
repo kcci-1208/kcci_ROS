@@ -220,6 +220,120 @@ class FakeServerTest(unittest.TestCase):
         after = cmds(rec, since=back)
         self.assertTrue(after and all(c["v"] == 0 for c in after))   # 재접속만으로는 안 감
 
+    def test_log_jsonl_records_latency_and_drop_reasons(self):
+        import os, tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            log_path = f.name
+        try:
+            async def client(url):
+                return await jc.run(url, JudgeConfig(), retry=0.2, log_jsonl=log_path)
+            self.run_pair(fs.scenario_source("open"),
+                          args(enable_at=0.3, stale=0.7, duration=1.4), client)
+            with open(log_path, encoding="utf-8") as f:
+                rows = [json.loads(line) for line in f if line.strip()]
+        finally:
+            if os.path.exists(log_path):
+                os.unlink(log_path)
+        sensor_rows = [r for r in rows if r.get("event") == "sensor_rx"]
+        tick_rows = [r for r in rows if r.get("event") == "tick_tx"]
+        self.assertTrue(any(r["accepted"] is True and r["drop_reason"] is None for r in sensor_rows))
+        self.assertTrue(any(r["accepted"] is False and r["drop_reason"] == "too_old" for r in sensor_rows))
+        self.assertTrue(any(r["last_sensor_seq"] is not None and r["last_sensor_t"] is not None
+                            and r["state"] == "FORWARD" for r in tick_rows))
+        self.assertTrue(any(r.get("scan_diag") and r["scan_diag"]["diag_cause"] == "ok"
+                            for r in sensor_rows if r["accepted"]))
+
+    def test_log_scan_and_frame_rx_diagnostics(self):
+        import os, tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f1, \
+                tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f2:
+            log_path, scan_path = f1.name, f2.name
+        try:
+            async def client(url):
+                return await jc.run(url, JudgeConfig(), retry=0.2,
+                                    log_jsonl=log_path, log_scan=scan_path)
+            self.run_pair(fs.scenario_source("open"),
+                          args(enable_at=0.2, duration=1.0), client)
+            with open(scan_path, encoding="utf-8") as f:
+                scan_rows = [json.loads(line) for line in f if line.strip()]
+            # frame_rx 기록 직접 검증 (제어 미개입)
+            trace = jc.TraceLogger(log_path)
+            try:
+                s = jc.Session(None, Judge(), trace=trace)
+                s.on_message(b"\x00" * 16)
+                s.on_message(b"\x01" * 24)
+            finally:
+                trace.close()
+            with open(log_path, encoding="utf-8") as f:
+                log_rows = [json.loads(line) for line in f if line.strip()]
+        finally:
+            for p in (log_path, scan_path):
+                if os.path.exists(p):
+                    os.unlink(p)
+        self.assertTrue(scan_rows and isinstance(scan_rows[0]["scan"]["ranges"], list))
+        frames = [r for r in log_rows if r.get("event") == "frame_rx"]
+        self.assertEqual([f["bytes"] for f in frames], [16, 24])
+        self.assertIsNone(frames[0]["gap_s"])
+        self.assertIsNotNone(frames[1]["gap_s"])
+
+
+class ScanDiagX4SyntheticTest(unittest.TestCase):
+    """PR #55 §7.3 X4(719빔, 0.5° 간격) 합성 스캔 4종 + 실제 장애물 구분 검증."""
+
+    def _x4_scan(self, fn):
+        import math
+        n = 719
+        step = 2 * math.pi / n
+        angle_min = -math.pi
+        ranges = [fn(angle_min + i * step) for i in range(n)]
+        return {"angle_min": angle_min, "angle_step": step, "ranges": ranges}
+
+    def test_synthetic_x4_four_cases_and_obstacle_distinction(self):
+        import math
+        from judge import scan_diag
+        cfg = JudgeConfig()
+
+        # (a) 2 m 앞 폭 0.6 m 판(정면 ±8°만 2.05 m, 나머지 None): 미관측(low_valid)으로 구분
+        board_2m = self._x4_scan(lambda a: 2.05 if abs(a) <= math.radians(8) else None)
+        d_a = scan_diag(board_2m, cfg)
+        self.assertFalse(d_a["observed"])
+        self.assertGreater(d_a["front_m"], 2.0)
+        self.assertTrue(d_a["diag_cause"].startswith("low_valid:"))
+
+        # (b) 8 m+ 트인 방향(정면 None, 옆벽만 1.2 m): None을 빈 공간으로 오인하지 않음
+        open_8m = self._x4_scan(lambda a: None if abs(a) <= math.radians(25) else 1.2)
+        d_b = scan_diag(open_8m, cfg)
+        self.assertFalse(d_b["observed"])
+        self.assertIsNone(d_b["front_m"])
+        self.assertTrue(d_b["diag_cause"].startswith("low_valid:"))
+
+        # (c) 정상 복도(양쪽 벽 + 전방 2.0 m): observed=True, diag_cause='ok'
+        corridor = self._x4_scan(lambda a: 2.0 if abs(a) <= math.radians(30) else 1.0)
+        d_c = scan_diag(corridor, cfg)
+        self.assertTrue(d_c["observed"])
+        self.assertEqual(d_c["diag_cause"], "ok")
+
+        # (d) 0.12 m 초근접 None(정면 ±15° None, 옆 15~30° 0.15 m): 절대 ok가 아님
+        near_none = self._x4_scan(
+            lambda a: None if abs(a) <= math.radians(15) else (0.15 if abs(a) <= math.radians(30) else 1.5)
+        )
+        d_d = scan_diag(near_none, cfg)
+        self.assertNotEqual(d_d["diag_cause"], "ok")
+        self.assertFalse(d_d["observed"])
+
+        # (e) 실제 장애물 0.35 m (관측 정상): obstacle_within_stop으로 미관측과 명확히 구분
+        obs_35 = self._x4_scan(lambda a: 0.35 if abs(a) <= math.radians(30) else 1.5)
+        d_e = scan_diag(obs_35, cfg)
+        self.assertTrue(d_e["observed"])
+        self.assertEqual(d_e["diag_cause"], "obstacle_within_stop")
+
+        # (f) 근접 장애물(0.35 m) + 관측 부족(None 다수) 공존: 두 원인을 모두 기록
+        obs_and_none = self._x4_scan(lambda a: 0.35 if abs(a) <= math.radians(5) else None)
+        d_f = scan_diag(obs_and_none, cfg)
+        self.assertFalse(d_f["observed"])
+        self.assertIn("obstacle_within_stop", d_f["diag_causes"])
+        self.assertTrue(any(c.startswith("low_valid:") for c in d_f["diag_causes"]))
+
 
 @unittest.skipIf(websockets is None, "websockets 패키지 없음")
 class ReplayTest(unittest.TestCase):

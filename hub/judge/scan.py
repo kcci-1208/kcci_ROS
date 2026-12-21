@@ -99,3 +99,81 @@ def read_sectors(scan: dict, cfg: JudgeConfig) -> tuple[SectorReading, SectorRea
     return (front_corridor(scan, cfg),
             sector(scan, cfg.side_center_angle, cfg.side_half_angle, cfg),
             sector(scan, -cfg.side_center_angle, cfg.side_half_angle, cfg))
+
+
+def _coverage_detail(scan: dict, look: float, cfg: JudgeConfig, tag: str) -> dict:
+    """_coverage와 같은 기준으로 구간별(우·중·좌) 유효 비율과 실패 원인을 반환한다."""
+    angle_min = float(scan["angle_min"])
+    raw_step = float(scan["angle_step"])
+    step = abs(raw_step)
+    base = {"look_deg": round(math.degrees(look), 2)}
+    if step > cfg.max_angle_step:
+        return {**base, "ratios": [0.0, 0.0, 0.0], "good": [0, 0, 0],
+                "expected": 0.0, "min_ratio": 0.0, "cause": "too_sparse"}
+    good = [0, 0, 0]
+    lo = hi = None
+    for i, r in enumerate(scan["ranges"]):
+        ang = _wrap(angle_min + i * raw_step)
+        if abs(ang) > look + step:
+            continue
+        lo = ang if lo is None else min(lo, ang)
+        hi = ang if hi is None else max(hi, ang)
+        if abs(ang) <= look and _valid(r, cfg):
+            good[0 if ang < -look / 3 else (2 if ang > look / 3 else 1)] += 1
+    if lo is None or lo > -look + step or hi < look - step:
+        return {**base, "ratios": [0.0, 0.0, 0.0], "good": good,
+                "expected": 0.0, "min_ratio": 0.0, "cause": "truncated"}
+    expected = max(1.0, (2 * look / 3) / step)
+    ratios = [round(min(1.0, g / expected), 4) for g in good]
+    min_ratio = min(ratios)
+    if min_ratio < cfg.min_valid_ratio:
+        side = ("right", "center", "left")[ratios.index(min_ratio)]
+        cause = f"low_valid:{tag}_{side}"
+    else:
+        cause = "ok"
+    return {**base, "ratios": ratios, "good": good,
+            "expected": round(expected, 2), "min_ratio": min_ratio, "cause": cause}
+
+
+def scan_diag(scan: dict, cfg: JudgeConfig) -> dict:
+    """판단 로직을 바꾸지 않고 스캔 관측 상태·원인(장애물 vs 미관측)을 진단한다."""
+    ranges = scan["ranges"]
+    n_beams = len(ranges)
+    none_count = sum(1 for r in ranges if r is None)
+    valid_count = sum(1 for r in ranges if _valid(r, cfg))
+    front, left, right = read_sectors(scan, cfg)
+    stop_d = _coverage_detail(scan, math.atan2(cfg.half_width, cfg.stop_dist), cfg, "stop")
+    clear_d = _coverage_detail(scan, math.atan2(cfg.half_width, cfg.clear_dist), cfg, "clear")
+
+    causes = []
+    if front.min_m is not None and front.min_m < cfg.stop_dist:
+        causes.append("obstacle_within_stop")
+    elif front.min_m is not None and front.min_m < cfg.clear_dist:
+        causes.append("obstacle_within_clear")
+    if not front.observed:
+        if stop_d["cause"] != "ok":
+            causes.append(stop_d["cause"])
+        elif clear_d["cause"] != "ok":
+            causes.append(clear_d["cause"])
+        else:
+            causes.append("unobserved")
+    cause = "+".join(causes) if causes else "ok"
+
+    return {
+        "n_beams": n_beams,
+        "angle_min": round(float(scan["angle_min"]), 5),
+        "angle_step": round(float(scan["angle_step"]), 5),
+        "valid_count": valid_count,
+        "none_count": none_count,
+        "invalid_other_count": n_beams - valid_count - none_count,
+        "front_m": round(front.min_m, 4) if front.min_m is not None else None,
+        "observed": front.observed,
+        "stop": stop_d,
+        "clear": clear_d,
+        "left_m": round(left.min_m, 4) if left.min_m is not None else None,
+        "left_valid_ratio": round(left.valid_ratio, 4),
+        "right_m": round(right.min_m, 4) if right.min_m is not None else None,
+        "right_valid_ratio": round(right.valid_ratio, 4),
+        "diag_causes": causes,
+        "diag_cause": cause,
+    }

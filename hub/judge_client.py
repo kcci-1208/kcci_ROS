@@ -18,7 +18,7 @@ import time
 
 import websockets
 
-from judge import Judge, JudgeConfig
+from judge import Judge, JudgeConfig, scan_diag
 from protocol_b import VERSION, decode_message, is_hello
 
 log = logging.getLogger("judge_client")
@@ -45,10 +45,12 @@ class TraceLogger:
 class Session:
     """접속 1회 동안의 상태. 접속이 끝나면 버린다."""
 
-    def __init__(self, ws, judge: Judge, trace: TraceLogger | None = None):
+    def __init__(self, ws, judge: Judge, trace: TraceLogger | None = None,
+                 scan_trace: TraceLogger | None = None):
         self.ws = ws
         self.judge = judge
         self.trace = trace
+        self.scan_trace = scan_trace
         self.seq = 0
         self.rx_seq = None
         self.seq_gaps = 0
@@ -58,6 +60,10 @@ class Session:
         self.last_sensor_seq: int | None = None
         self.last_sensor_t: float | None = None
         self.last_sensor_rx_mono: float | None = None
+        self.last_diag: dict | None = None
+        self._last_state_pair: tuple[str, str] | None = None
+        self.frame_rx_count = 0
+        self._last_frame_rx_mono: float | None = None
 
     def _trace(self, record: dict) -> None:
         if self.trace is not None:
@@ -72,8 +78,14 @@ class Session:
     def on_message(self, raw) -> None:
         now = time.monotonic()   # 타임아웃은 이쪽 단조 시계, sensor의 t 비교는 벽시계(wall_now)
         wall_now = time.time()
-        # 규약 B의 바이너리 frame은 추론 연결 단계에서 처리한다.
+        # 규약 B의 바이너리 frame은 제어에는 쓰지 않고 수신 시각·길이만 기록한다.
         if isinstance(raw, bytes):
+            self.frame_rx_count += 1
+            gap_s = round(now - self._last_frame_rx_mono, 6) if self._last_frame_rx_mono is not None else None
+            self._last_frame_rx_mono = now
+            self._trace({"event": "frame_rx", "index": self.frame_rx_count,
+                         "bytes": len(raw), "gap_s": gap_s,
+                         "rx_wall_t": wall_now, "rx_mono_t": now})
             return
         msg = decode_message(raw)
         if msg is None:
@@ -97,10 +109,17 @@ class Session:
         if kind == "sensor":
             accepted = self.judge.on_sensor(msg, now, wall_now=wall_now)
             sensor_t = msg.get("t")
+            diag = None
             if accepted:
                 self.last_sensor_seq = seq
                 self.last_sensor_t = sensor_t
                 self.last_sensor_rx_mono = now
+                try:
+                    diag = scan_diag(msg["scan"], self.judge.cfg)
+                except Exception as e:
+                    log.warning("scan_diag 예외 무시: %s", e.__class__.__name__)
+                    diag = {"observed": None, "diag_cause": f"diag_error:{e.__class__.__name__}"}
+                self.last_diag = diag
             else:
                 log.debug("sensor 버림 (%s, 누적 %d)",
                           self.judge.last_sensor_drop_reason, self.judge.dropped_stale)
@@ -115,7 +134,17 @@ class Session:
                 "drop_reason": None if accepted else self.judge.last_sensor_drop_reason,
                 "robot_ok": msg.get("robot_ok"),
                 "safety": msg.get("safety"),
+                "scan_diag": diag,
             })
+            if self.scan_trace is not None and isinstance(msg.get("scan"), dict):
+                self.scan_trace.write({
+                    "seq": seq,
+                    "t": sensor_t,
+                    "rx_wall_t": wall_now,
+                    "accepted": accepted,
+                    "drop_reason": None if accepted else self.judge.last_sensor_drop_reason,
+                    "scan": msg["scan"],
+                })
         elif kind == "enable":
             on = msg.get("on")
             if isinstance(on, bool):
@@ -126,7 +155,8 @@ class Session:
                 log.info("enable %s%s", on, " (접속 동기화)" if sync else "")
                 refused = self.judge.last_refusal if self.judge.refused_starts != before else None
                 if refused:
-                    log.warning("시작 거절: %s", refused)
+                    log.warning("시작 거절: %s (diag=%s)",
+                                refused, self.last_diag["diag_cause"] if self.last_diag else "none")
                 self._trace({
                     "event": "enable_rx",
                     "seq": seq,
@@ -151,6 +181,12 @@ class Session:
             out = self.judge.tick(tick_mono)
             cmd_seq, tx_wall = await self.send(out.cmd_msg())
             state_seq, _ = await self.send(out.state_msg())
+            pair = (out.state, out.reason)
+            if pair != self._last_state_pair:
+                self._last_state_pair = pair
+                log.info("상태: %s/%s (front_m=%s, diag=%s)",
+                         out.state, out.reason, out.front_m,
+                         self.last_diag["diag_cause"] if self.last_diag else "none")
             self._trace({
                 "event": "tick_tx",
                 "cmd_seq": cmd_seq,
@@ -165,6 +201,8 @@ class Session:
                 "state": out.state,
                 "reason": out.reason,
                 "front_m": out.front_m,
+                "observed": self.last_diag["observed"] if self.last_diag else None,
+                "diag_cause": self.last_diag["diag_cause"] if self.last_diag else None,
             })
             if out.frame_req != self.frame_req:
                 self.frame_req = out.frame_req
@@ -194,7 +232,8 @@ async def receive_loop(ws, session):
         session.on_message(raw)
 
 
-async def run_once(url: str, judge: Judge, trace: TraceLogger | None = None) -> str:
+async def run_once(url: str, judge: Judge, trace: TraceLogger | None = None,
+                   scan_trace: TraceLogger | None = None) -> str:
     """한 번 접속해서 끊길 때까지 돈다. 끝난 이유를 돌려준다."""
     async with websockets.connect(url) as ws:
         status = await handshake(ws)
@@ -203,7 +242,7 @@ async def run_once(url: str, judge: Judge, trace: TraceLogger | None = None) -> 
                 trace.write({"event": "lifecycle", "state": "handshake_failed", "reason": status,
                              "wall_t": time.time(), "mono_t": time.monotonic()})
             return status
-        s = Session(ws, judge, trace=trace)
+        s = Session(ws, judge, trace=trace, scan_trace=scan_trace)
         if trace is not None:
             trace.write({"event": "lifecycle", "state": "connected", "version": VERSION,
                          "wall_t": time.time(), "mono_t": time.monotonic()})
@@ -224,18 +263,20 @@ async def run_once(url: str, judge: Judge, trace: TraceLogger | None = None) -> 
                 trace.write({"event": "lifecycle", "state": "disconnected",
                              "seq_gaps": s.seq_gaps, "bad": s.bad,
                              "dropped_stale": s.judge.dropped_stale,
+                             "frame_rx_count": s.frame_rx_count,
                              "wall_t": time.time(), "mono_t": time.monotonic()})
         return "closed"
 
 
 async def run(url: str, cfg: JudgeConfig, retry: float = 1.0, once: bool = False,
-              log_jsonl: str | None = None) -> None:
+              log_jsonl: str | None = None, log_scan: str | None = None) -> None:
     judge = Judge(cfg)                               # 재접속해도 같은 판단 코어를 쓴다
     trace = TraceLogger(log_jsonl) if log_jsonl else None
+    scan_trace = TraceLogger(log_scan) if log_scan else None
     try:
         while True:
             try:
-                why = await run_once(url, judge, trace=trace)
+                why = await run_once(url, judge, trace=trace, scan_trace=scan_trace)
             except (OSError, websockets.ConnectionClosed, websockets.InvalidHandshake) as e:
                 why = f"error: {e.__class__.__name__}"
             log.info("연결 끝 (%s)", why)
@@ -245,6 +286,8 @@ async def run(url: str, cfg: JudgeConfig, retry: float = 1.0, once: bool = False
     finally:
         if trace is not None:
             trace.close()
+        if scan_trace is not None:
+            scan_trace.close()
 
 
 def main() -> None:
@@ -252,13 +295,16 @@ def main() -> None:
     ap.add_argument("--url", default=os.environ.get("JUDGE_SERVER_URL", "ws://127.0.0.1:8765"))
     ap.add_argument("--once", action="store_true", help="끊기면 재접속하지 않고 끝냄")
     ap.add_argument("--log-jsonl", default=None,
-                    help="지연·수용 여부 분석용 JSONL 기록 파일 경로 (선택)")
+                    help="지연·수용 여부·스캔 진단 분석용 JSONL 기록 파일 경로 (선택)")
+    ap.add_argument("--log-scan", default=None,
+                    help="원본 sensor.scan 저장용 JSONL 경로 (선택, 저장소 밖에 저장)")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     try:
-        asyncio.run(run(a.url, JudgeConfig(), once=a.once, log_jsonl=a.log_jsonl))
+        asyncio.run(run(a.url, JudgeConfig(), once=a.once,
+                        log_jsonl=a.log_jsonl, log_scan=a.log_scan))
     except KeyboardInterrupt:
         pass
 

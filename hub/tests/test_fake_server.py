@@ -220,6 +220,27 @@ class FakeServerTest(unittest.TestCase):
         after = cmds(rec, since=back)
         self.assertTrue(after and all(c["v"] == 0 for c in after))   # 재접속만으로는 안 감
 
+    def test_log_jsonl_records_latency_and_drop_reasons(self):
+        import os, tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            log_path = f.name
+        try:
+            async def client(url):
+                return await jc.run(url, JudgeConfig(), retry=0.2, log_jsonl=log_path)
+            self.run_pair(fs.scenario_source("open"),
+                          args(enable_at=0.3, stale=0.7, duration=1.4), client)
+            with open(log_path, encoding="utf-8") as f:
+                rows = [json.loads(line) for line in f if line.strip()]
+        finally:
+            if os.path.exists(log_path):
+                os.unlink(log_path)
+        sensor_rows = [r for r in rows if r.get("event") == "sensor_rx"]
+        tick_rows = [r for r in rows if r.get("event") == "tick_tx"]
+        self.assertTrue(any(r["accepted"] is True and r["drop_reason"] is None for r in sensor_rows))
+        self.assertTrue(any(r["accepted"] is False and r["drop_reason"] == "too_old" for r in sensor_rows))
+        self.assertTrue(any(r["last_sensor_seq"] is not None and r["last_sensor_t"] is not None
+                            and r["state"] == "FORWARD" for r in tick_rows))
+
 
 @unittest.skipIf(websockets is None, "websockets 패키지 없음")
 class ReplayTest(unittest.TestCase):

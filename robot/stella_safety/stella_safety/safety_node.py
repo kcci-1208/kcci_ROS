@@ -39,10 +39,12 @@ class SafetyNode(Node):
         self.declare_parameter('front_stop_m', defaults.front_stop_m)
         self.declare_parameter('front_half_angle_deg', defaults.front_half_angle_deg)
         self.declare_parameter('scan_timeout_s', defaults.scan_timeout_s)
+        self.declare_parameter('near_hold', defaults.near_hold)
 
         self._core = SafetyCore(self._read_params())
         self._last_out = None
         self._last_blocked_log = 0.0
+        self._scan_was_stale = None   # 직전 제어 주기에 /scan 이 끊겨 있었는지 (처음엔 모름)
 
         self._pub_cmd = self.create_publisher(Twist, '/cmd_vel', 10)
         self._pub_state = self.create_publisher(String, '/safety_state', 10)
@@ -54,10 +56,11 @@ class SafetyNode(Node):
         self.create_timer(1.0 / STATE_HZ, self._publish_state)
         self.get_logger().info(
             'stella_safety 시작: timeout=%.2fs max_linear=%.2f max_angular=%.2f '
-            'proximity=%s front_stop=%.2fm scan_timeout=%.1fs'
+            'proximity=%s front_stop=%.2fm scan_timeout=%.1fs near_hold=%s'
             % (self._core.params.timeout_s, self._core.params.max_linear,
                self._core.params.max_angular, self._core.params.proximity_enabled,
-               self._core.params.front_stop_m, self._core.params.scan_timeout_s))
+               self._core.params.front_stop_m, self._core.params.scan_timeout_s,
+               self._core.params.near_hold))
 
     # ---- 파라미터 -------------------------------------------------------
 
@@ -71,6 +74,7 @@ class SafetyNode(Node):
             front_stop_m=get('front_stop_m').value,
             front_half_angle_deg=get('front_half_angle_deg').value,
             scan_timeout_s=get('scan_timeout_s').value,
+            near_hold=get('near_hold').value,
         )
 
     @staticmethod
@@ -89,7 +93,12 @@ class SafetyNode(Node):
         front = front_min_distance(
             msg.ranges, msg.angle_min, msg.angle_increment,
             self._core.params.front_half_angle_deg, msg.range_min, msg.range_max)
-        self._core.on_scan(front, self._now())
+        now = self._now()
+        age = self._core.scan_age(now)
+        if age is not None and age > self._core.params.scan_timeout_s:
+            # 끊겼던 /scan 이 돌아왔다. 끊긴 시간을 남겨 라이다 끊김을 나중에 셀 수 있게 한다.
+            self.get_logger().info('/scan 복구: %.1f초 끊겼다가 다시 들어옴 (전진 차단 해제)' % age)
+        self._core.on_scan(front, now)
 
     def _on_estop(self, request: SetBool.Request, response: SetBool.Response):
         self._core.set_estop(request.data)
@@ -104,7 +113,18 @@ class SafetyNode(Node):
     # ---- 출력 ----------------------------------------------------------
 
     def _control(self):
-        out = self._core.step(self._now())
+        now = self._now()
+        stale = self._core.scan_stale(now)
+        if stale and self._scan_was_stale is not True:
+            age = self._core.scan_age(now)
+            if age is None:
+                self.get_logger().warn('/scan 을 아직 받지 못함: 전진을 막음 (라이다 확인)')
+            else:
+                self.get_logger().warn(
+                    '/scan 이 %.1f초 넘게 들어오지 않음: 전진을 막음 (라이다 끊김, '
+                    'docs/robot-troubleshooting.md 참고)' % age)
+        self._scan_was_stale = stale
+        out = self._core.step(now)
         self._last_out = out
         cmd = Twist()
         cmd.linear.x = out.v

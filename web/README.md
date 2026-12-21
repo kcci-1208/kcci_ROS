@@ -21,12 +21,23 @@
 - 끊긴 구간과 센서는 빨간색입니다. 로봇이나 판단이 끊겼거나, 비상정지 중이거나, 안전 상태를 모르면 시작 버튼을 비활성화하고 이유를 보여 줍니다(web 3.2). 기준은 서버의 `409`와 같습니다.
 - 로봇이 끊기면 전방 거리도 지웁니다. 판단이 예전 거리를 계속 보내기 때문입니다.
 
+## 기록 (web 5.1, 선택)
+
+- `api/events.py`: 서버 로그(`stella_web`·`relay`·`robot_link`)의 INFO 이상을 최근 200줄만 모아 규약 C `GET /api/log`로 돌려줍니다. 같은 문구가 연달아 나오면 한 줄로 합치고, 주소는 `(주소)`로 가립니다 `[제안]`.
+- 화면 맨 아래 **기록** 칸이 2초마다 읽어 최근 20줄을 보여 줍니다 `[제안]`. 메모리에만 두므로 서버를 다시 켜면 지워집니다.
+
+## deploy/ (파이1 자동 시작, web 4.1)
+
+- `stella-web.service`: systemd 설정. 웹 서버와 중계기는 한 프로그램이라 하나만 있습니다. 꺼지면 2초 뒤 다시 켭니다 `[제안]`.
+- `install.sh`: 패키지 설치, 토큰 만들기, 자동 시작 등록. 토큰과 로봇 주소는 `/etc/stella-web.env`(root만 읽음)에만 둡니다 `[제안]`.
+- 사용법은 [docs/web-guide.md](../docs/web-guide.md) 3-D. 12/16 파이1에서 설치·재부팅·강제 종료를 확인했습니다(가짜 로봇). 실제 로봇 주소로는 아직 시험하지 않았습니다.
+
 ## api/ (웹 API와 중계기)
 
 | 파일 | 내용 |
 |---|---|
 | `stella_web.py` | 웹 API (규약 C). `GET /api/status`, `POST /api/auto`, `POST /api/estop`, `/api/` 토큰 인증 |
-| `robot_link.py` | 로봇 rosbridge 접속 (규약 A). `/scan`·`/odom`·`/safety_state` 최신 값 보관, 10 Hz로 줄여 구독, 1초마다 재접속, `/cmd_vel_auto` 발행, 서비스 호출(`/estop`) |
+| `robot_link.py` | 로봇 rosbridge 접속 (규약 A). `/scan_reliable`·`/odom`·`/safety_state` 최신 값 보관, 10 Hz로 줄여 구독, 1초마다 재접속, `/cmd_vel_auto` 발행, 서비스 호출(`/estop`) |
 | `relay.py` | 중계기 (pi-hub 4.7, 규약 A ↔ B). 판단 접속 대기, `sensor`·`enable` 송신, `cmd`·`state` 수신. `stella_web.py`가 함께 실행 |
 | `test_relay.py` | 가짜 로봇과 시험용 판단을 붙여 중계·정지·끊김 확인 |
 | `test_stella_web.py` | 가짜 로봇을 띄워 `GET /api/status` 확인 |
@@ -54,7 +65,7 @@ curl -H "Authorization: Bearer <토큰>" http://127.0.0.1:8080/api/status
 | `--host` | `127.0.0.1` | `[제안]` 이 컴퓨터만. 파이1에서 PC가 접속하려면 `0.0.0.0` |
 | `--port` | `8080` | `[제안]` |
 | `--robot-url` | `ws://127.0.0.1:9090` | `[미정]` 로봇 rosbridge 주소 (규약 A) |
-| `--stale` | `1.0` | `[제안]` `/odom` 등이 이 시간(초) 동안 안 오면 `lost`. `/scan`은 규약 A의 0.5초 |
+| `--stale` | `1.0` | `[제안]` `/odom` 등이 이 시간(초) 동안 안 오면 `lost`. 스캔(`/scan_reliable`)은 규약 A의 0.5초 |
 | `--estop-timeout` | `1.0` | `[제안]` 로봇이 비상정지에 이 시간(초) 안에 답하지 않으면 `503` |
 | `--judge-host` | `127.0.0.1` | `[제안]` 이 컴퓨터만. 파이2가 접속하려면 `0.0.0.0` (아래 주의) |
 | `--judge-port` | `8765` | `[제안]` 판단을 기다릴 포트. `hub/judge_client.py` 기본값과 같음 |
@@ -89,7 +100,7 @@ curl -X POST -H "Authorization: Bearer <토큰>" -H "Content-Type: application/j
 
 끊김 감지와 재연결 (pi-hub 4.4)
 
-- 로봇: 연결이 끊기거나 `/scan`이 0.5초 없으면 `pi1_robot`이 `lost`입니다. 끊긴 동안 1초마다 접속을 시도합니다(시도 1번은 최대 1초 `[제안]`).
+- 로봇: 연결이 끊기거나 스캔(`/scan_reliable`)이 0.5초 없으면 `pi1_robot`이 `lost`입니다. 서버는 라이다 원본 `/scan`이 아니라 로봇의 `scan_relay`가 다시 내는 `/scan_reliable`을 받습니다(Foxy rosbridge가 `/scan`을 받지 못해서, 12/15). 로봇에서 `scan_relay`가 꺼져 있으면 로봇이 멀쩡해도 `lost`입니다. 끊긴 동안 1초마다 접속을 시도합니다(시도 1번은 최대 1초 `[제안]`).
 - 전원이나 와이파이가 갑자기 끊겨 종료 신호가 오지 않으면, 1초 동안 조용할 때 ping을 보내고 0.5초 안에 답이 없으면 끊고 다시 접속합니다 `[제안]`.
 - 판단: 서버는 기다리고 판단이 1초마다 다시 접속합니다. `cmd`가 0.5초 없거나 연결이 끊기면 `pi1_pi2`가 `lost`입니다.
 - 라이다만 끊기면 `pi1_robot`과 `sensors.scan`만 `lost`이고 `odom`과 `safety`는 계속 표시됩니다.
@@ -102,7 +113,7 @@ curl -X POST -H "Authorization: Bearer <토큰>" -H "Content-Type: application/j
 
 중계기 (pi-hub 4.7)
 
-- 판단에 0.1초마다 `sensor`를 보냅니다. 로봇이 끊겼거나 `/scan`이 0.5초 동안 없으면 `robot_ok:false`입니다. `/scan`은 약 7.6 Hz라 같은 스캔이 다시 나갈 수 있습니다.
+- 판단에 0.1초마다 `sensor`를 보냅니다. 로봇이 끊겼거나 스캔이 0.5초 동안 없으면 `robot_ok:false`입니다. 스캔은 약 7.6 Hz라 같은 스캔이 다시 나갈 수 있습니다.
 - 로봇에는 정지 중에도 0.1초마다 `/cmd_vel_auto`를 보냅니다. 값이 바뀌면 바로 보냅니다 `[제안]`.
 - 자동 모드가 꺼져 있거나 `[제안]`, 판단이 끊겼거나, `cmd`가 0.5초 동안 없으면 로봇에 0을 보냅니다. 뒤의 두 경우에는 자동 모드도 끄고, 다시 켜기 전에는 움직이지 않습니다.
 - 판단은 1개만 받습니다 `[제안]`. 이미 붙어 있으면 새 접속을 거절합니다.

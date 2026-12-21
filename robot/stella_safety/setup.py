@@ -23,6 +23,8 @@ setup(
     entry_points={
         'console_scripts': [
             'safety_node = stella_safety.safety_node:main',
+            'scan_relay = stella_safety.scan_relay:main',
+            'lidar_watchdog = stella_safety.lidar_watchdog:main',
         ],
     },
 )

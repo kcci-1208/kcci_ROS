@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "tools" / "mock_robot"))
 import mock_robot as mr  # noqa: E402
-from robot_link import RobotLink  # noqa: E402
+from robot_link import SCAN_TOPIC, RobotLink  # noqa: E402
 from stella_web import create_app  # noqa: E402
 
 STALE = 0.3
@@ -172,7 +172,7 @@ class StatusTest(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(lambda s: s["links"]["pi1_robot"] == "ok" and s["sensors"]["odom"] == "ok")
         self.robot.on_estop(True)
         on_text = self.link._on_text
-        self.link._on_text = lambda d: None if '"/scan"' in d else on_text(d)
+        self.link._on_text = lambda d: None if f'"{SCAN_TOPIC}"' in d else on_text(d)
         t = time.monotonic()
         s = await self.wait_for(lambda s: s["links"]["pi1_robot"] == "lost")
         self.assertTrue(0.3 <= time.monotonic() - t <= 0.8)
@@ -234,6 +234,36 @@ class StatusTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await r.json(), {"engaged": False})
         self.assertFalse(self.robot.estop)
         await self.wait_for(lambda s: s["safety"] != "estop")
+
+    # ---- web 5.1 이벤트 로그 ----
+    async def log(self) -> list:
+        r = await self.client.get("/api/log", headers=AUTH)
+        self.assertEqual(r.status, 200)
+        return await r.json()
+
+    async def test_event_log_keeps_loss_and_estop(self):
+        await self.open_web(f"ws://127.0.0.1:{self.port}")
+        await self.wait_for(lambda s: s["links"]["pi1_robot"] == "ok")
+        port = self.port
+        await self.stop_mock()
+        await self.wait_for(lambda s: s["links"]["pi1_robot"] == "lost")
+        await self.start_mock(port)
+        await self.wait_for(lambda s: s["links"]["pi1_robot"] == "ok")
+        await self.estop({"engage": True})
+        events = await self.log()
+        msgs = [e["msg"] for e in events]
+        self.assertTrue(all(set(e) == {"t", "msg"} for e in events), events)     # 규약 C 모양 그대로
+        self.assertEqual([e["t"] for e in events], sorted(e["t"] for e in events))
+        self.assertTrue(any("로봇 연결 끊김" in m for m in msgs), msgs)
+        self.assertGreaterEqual(sum("로봇 연결" in m and "끊김" not in m for m in msgs), 2, msgs)
+        self.assertTrue(any("비상정지 발동" in m for m in msgs), msgs)
+        self.assertFalse(any("127.0.0.1" in m for m in msgs), msgs)              # 주소는 숨김
+        self.assertLess(abs(events[-1]["t"] - time.time()), 5)
+
+    async def test_event_log_needs_token(self):
+        await self.open_web(f"ws://127.0.0.1:{self.port}")
+        r = await self.client.get("/api/log")
+        self.assertEqual(r.status, 401)
 
     async def test_estop_without_robot_is_503(self):
         await self.stop_mock()

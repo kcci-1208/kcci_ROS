@@ -44,7 +44,7 @@
 
 | 이름 | 타입 | 방향 | 주기 |
 |---|---|---|---|
-| `/scan` | `sensor_msgs/LaserScan` | 로봇 → 서버 | 10 Hz (구독 시 `throttle_rate` 100 ms) `[결정: 그대로 / 줄여서]` |
+| `/scan_reliable` (12/15 `/scan`에서 변경, `docs/interfaces.md` §2) | `sensor_msgs/LaserScan` | 로봇 → 서버 | 10 Hz (구독 시 `throttle_rate` 100 ms) `[결정: 그대로 / 줄여서]` |
 | `/odom` | `nav_msgs/Odometry` | 로봇 → 서버 | 10 Hz로 줄여 구독 |
 | `/safety_state` | `std_msgs/String` (JSON) | 로봇 → 서버 | 10 Hz |
 | `/cmd_vel_auto` | `geometry_msgs/Twist` | 서버 → 로봇 | 10 Hz, 정지 중에도 0을 계속 보냄 |
@@ -77,7 +77,7 @@ ROS 표준을 따른다: 거리 m, 속도 m/s, 각속도 rad/s. 앞이 +x, 왼�
 |---|---|---|
 | `/cmd_vel_auto`가 0.5초 동안 안 옴 (원본) | 0 속도 발행, `mode`=`timeout` | – |
 | rosbridge 연결 끊김 | 위와 같음(명령이 끊기므로) | 판단에 `robot_ok`=`false`, 화면에 "로봇 끊김", 1초마다 재접속 |
-| `/scan`이 0.5초 동안 안 옴 | – | 판단에 `robot_ok`=`false` |
+| `/scan_reliable`이 0.5초 동안 안 옴 | – | 판단에 `robot_ok`=`false` |
 | 영상 끊김 | – | 판단에 `frame` 없음. 판단은 사람 여부를 "모름"으로 처리 |
 
 ### A-6. 안전
@@ -205,53 +205,9 @@ ROS 표준을 따른다: 거리 m, 속도 m/s, 각속도 rad/s. 앞이 +x, 왼�
 
 `version`을 올리고, 저장소의 `interfaces.md`와 `contracts/`를 함께 고친다. 서버 담당과 판단 담당이 모두 승인해야 한다.
 
-## 규약 C: PC(브라우저) ↔ 서버(파이1) `v0.2 초안`
+## 규약 C: PC(브라우저) ↔ 서버(파이1) `C-1.0 확정`
 
-기존 `docs/interfaces.md` §2의 웹 API와 토큰 인증을 그대로 쓰고(원본), 브라우저 끊김 판정과 오류 응답을 더했다. 브라우저에는 rosbridge를 노출하지 않는다.
-
-### C-1. 연결
-
-| 항목 | 값 |
-|---|---|
-| 방식 | HTTP + JSON. 같은 공유기 안에서만 접속, 공용 인터넷에 열지 않음 |
-| 인증 | 모든 요청에 `Authorization: Bearer <토큰>`. 토큰은 파이1 환경 변수에만 둔다. 없거나 틀리면 `401` |
-| 끊김 판정 | 브라우저는 0.5초마다 `GET /api/status`를 부른다. **2초**(v0.2, 2026-12-14 확정) 동안 요청이 없으면 서버가 자동 모드를 끈다 |
-
-### C-2. API
-
-| 메서드 · 경로 | 요청 | 응답 |
-|---|---|---|
-| `GET /api/status` | – | 아래 예시 |
-| `POST /api/auto` | `{"enable":true}` | `{"enabled":true}` |
-| `POST /api/estop` | `{"engage":true}` 발동 / `false` 해제 | `{"engaged":true}` |
-| `GET /api/log` (선택) | – | `[{"t":0.0,"msg":"..."}]` |
-
-```json
-{"auto":{"enabled":true,"state":"STOP","reason":"obstacle_front","front_m":0.42,"person":null},
- "odom":{"x":0.52,"y":0.01,"yaw":0.03,"v":0.0,"w":0.0},
- "safety":"ok",
- "links":{"pc_pi1":"ok","pi1_robot":"ok","pi1_pi2":"ok"},
- "sensors":{"scan":"ok","odom":"ok","camera":"none"}}
-```
-
-- 기존 초안의 `pi2_robot` 구간은 없앴다. 판단은 로봇과 직접 연결하지 않으므로 구간은 `pi1_robot`, `pi1_pi2` 두 개다.
-- 값: `ok` / `lost` / `none`(장치 없음).
-
-### C-3. 오류와 이상 상황
-
-| 상황 | 서버 응답·동작 |
-|---|---|
-| 로봇 또는 판단이 끊긴 상태에서 자동 시작 요청 | `409`, 자동 모드 켜지지 않음 |
-| 비상정지 중 자동 시작 요청 | `409` |
-| 브라우저 요청이 끊김 판정 시간 동안 없음 | 자동 모드 끔(판단에 `enable on:false`), 로그 기록 |
-| 로봇이 비상정지 요청에 응답하지 않음 | `503`, 화면에 "비상정지 확인 안 됨" 표시 |
-
-### C-4. 화면에 꼭 보여야 하는 것
-
-- 자동 시작·정지 버튼, 비상정지 버튼(항상 눌림 가능)
-- 구간별 연결 상태. 끊긴 구간은 빨간색, 그때 시작 버튼은 비활성
-- 판단 상태와 정지 이유, 전방 거리, 사람 여부
-- 영상 보기는 선택 과제다 `[결정]`.
+2026-12-15에 확정되어 [interfaces.md §4](interfaces.md#4-규약-c-pc브라우저--서버파이1-c-10-확정-2026-12-15)로 옮겼다. 이 아래 초안(v0.2)은 지웠다. 확정 내용은 interfaces.md만 본다.
 
 ## 작업 분류표
 

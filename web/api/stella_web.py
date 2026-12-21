@@ -26,29 +26,31 @@ from typing import Optional
 from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from events import EventLog  # noqa: E402
 from relay import Relay  # noqa: E402
-from robot_link import RobotLink, RobotUnavailable  # noqa: E402
+from robot_link import SCAN_TOPIC, RobotLink, RobotUnavailable  # noqa: E402
 
 log = logging.getLogger("stella_web")
 
 LINK_KEY = web.AppKey("robot_link", RobotLink)
 RELAY_KEY = web.AppKey("relay", Relay)
 ESTOP_TIMEOUT_KEY = web.AppKey("estop_timeout", float)
+EVENTS_KEY = web.AppKey("events", EventLog)
 ESTOP_SERVICE = "/estop"  # 규약 A: std_srvs/SetBool
 UI_DIR = Path(__file__).resolve().parents[1] / "ui"
 TOKEN_ENV = "STELLA_WEB_TOKEN"  # [제안] 환경 변수 이름
 
 
 def error(status: int, reason: str) -> web.Response:
-    """[제안] 오류 응답 본문 {"error": "<짧은 이유>"}"""
+    """오류 응답 본문 {"error": "<짧은 이유>"} (규약 C-1.0 오류 응답)"""
     return web.json_response({"error": reason}, status=status)
 
 
 def auth_middleware(token: str):
-    """규약 C-1: `/api/` 요청에 `Authorization: Bearer <토큰>` 확인. 없거나 틀리면 401.
+    """규약 C-1.0 연결과 인증: `/api/` 요청에 `Authorization: Bearer <토큰>` 확인. 없거나 틀리면 401.
 
-    [제안] 화면 파일(`/`, `/ui/`)은 브라우저가 처음 열 때 헤더를 붙일 수 없어 토큰 없이 보낸다.
-    화면 파일에는 비밀 값을 넣지 않는다. 규약 C-1의 "모든 요청"과 달라 팀 확인이 필요하다 [미정].
+    화면 파일(`/`, `/ui/`)은 브라우저가 처음 열 때 헤더를 붙일 수 없어 토큰 없이 보낸다.
+    화면 파일에는 비밀 값을 넣지 않는다.
     """
     expected = token.encode()
 
@@ -79,7 +81,7 @@ def build_status(link: RobotLink, relay: Optional[Relay] = None) -> dict:
             "pi1_pi2": relay.link_state() if relay else "none",
         },
         "sensors": {
-            "scan": link.sensor_state("/scan"),
+            "scan": link.sensor_state(SCAN_TOPIC),
             "odom": link.sensor_state("/odom"),
             "camera": "none",  # 영상은 pi-hub 4.8·4.9
         },
@@ -106,6 +108,11 @@ async def get_status(request: web.Request) -> web.Response:
     return web.json_response(build_status(request.app[LINK_KEY], relay))
 
 
+async def get_log(request: web.Request) -> web.Response:
+    """규약 C `GET /api/log` (선택, web 5.1): 최근 이벤트 `[{"t":…,"msg":"…"}]`, 오래된 것부터."""
+    return web.json_response(request.app[EVENTS_KEY].items())
+
+
 async def read_flag(request: web.Request, key: str) -> Optional[bool]:
     """요청 본문 `{"<key>": true|false}`의 값. 형식이 틀리면 None."""
     try:
@@ -120,7 +127,7 @@ async def post_auto(request: web.Request) -> web.Response:
     """규약 C `POST /api/auto` (web 2.3). 요청 {"enable": true|false} → 응답 {"enabled": true|false}.
 
     로봇·판단이 끊겼거나 비상정지 중이면 409. 끄기는 판단이 끊겨 있어도 성공한다.
-    [제안] 409 본문은 {"error": "robot_lost"|"judge_lost"|"estop"|"safety_unknown"|"stopped"}.
+    409 본문(규약 C-1.0)은 {"error": "robot_lost"|"judge_lost"|"estop"|"safety_unknown"|"stopped"}.
     """
     enable = await read_flag(request, "enable")
     if enable is None:
@@ -143,9 +150,9 @@ async def post_estop(request: web.Request) -> web.Response:
     """규약 C `POST /api/estop` (web 2.5). 판단을 거치지 않고 로봇 `/estop`을 바로 호출한다.
 
     요청 {"engage": true|false} → 응답 {"engaged": true|false}.
-    로봇이 연결되어 있지 않거나 시간 안에 응답하지 않으면 503 (규약 C-3).
-    [제안] 로봇이 success:false로 답해도 503, 요청 형식이 틀리면 400.
-    [제안] 발동하면 로봇의 답을 기다리지 않고 자동 모드도 끈다. 해제해도 다시 켜지지 않는다.
+    로봇이 연결되어 있지 않거나 시간 안에 응답하지 않으면 503 (규약 C-1.0 오류 응답).
+    로봇이 success:false로 답해도 503, 요청 형식이 틀리면 400 (규약 C-1.0).
+    발동하면 로봇의 답을 기다리지 않고 자동 모드도 끈다. 해제해도 다시 켜지지 않는다 (규약 C-1.0 규칙).
     """
     engage = await read_flag(request, "engage")
     if engage is None:
@@ -176,6 +183,7 @@ def create_app(link: RobotLink, token: Optional[str], estop_timeout_s: float = 1
     app = web.Application(middlewares=[auth_middleware(token)] if token else [])
     app[LINK_KEY] = link
     app[ESTOP_TIMEOUT_KEY] = estop_timeout_s
+    app[EVENTS_KEY] = events = EventLog()
     if relay:
         app[RELAY_KEY] = relay
     app.on_response_prepare.append(ui_headers)
@@ -184,8 +192,10 @@ def create_app(link: RobotLink, token: Optional[str], estop_timeout_s: float = 1
     app.router.add_get("/api/status", get_status)
     app.router.add_post("/api/auto", post_auto)
     app.router.add_post("/api/estop", post_estop)
+    app.router.add_get("/api/log", get_log)
 
     async def lifecycle(app: web.Application):
+        events.attach()
         await link.start()
         try:
             if relay:
@@ -195,6 +205,7 @@ def create_app(link: RobotLink, token: Optional[str], estop_timeout_s: float = 1
                 await relay.stop()      # 로봇 연결이 살아 있을 때 0을 보내고 닫는다
         finally:
             await link.stop()
+            events.detach()
 
     app.cleanup_ctx.append(lifecycle)
     return app
@@ -208,7 +219,7 @@ def main() -> None:
     ap.add_argument("--robot-url", default="ws://127.0.0.1:9090",
                     help="[미정] 로봇 rosbridge 주소 (기본: 가짜 로봇)")
     ap.add_argument("--stale", type=float, default=1.0,
-                    help="[제안] /odom 등이 이 시간(초) 동안 안 오면 lost (/scan은 규약 A의 0.5초)")
+                    help="[제안] /odom 등이 이 시간(초) 동안 안 오면 lost (스캔은 규약 A의 0.5초)")
     ap.add_argument("--estop-timeout", type=float, default=1.0,
                     help="[제안] 로봇이 비상정지에 이 시간(초) 안에 답하지 않으면 503")
     ap.add_argument("--judge-host", default="127.0.0.1",

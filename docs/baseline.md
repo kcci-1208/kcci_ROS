@@ -175,3 +175,90 @@ v2.0 `stella_md`는 구조가 다르다. 노드가 시작할 때 **모터 컨트
 미측정: 노트북 쪽 지연의 원인 확인, DHCP 예약(재부팅 뒤 IP 유지), 복도 위치에서의 신호, bringup·rosbridge가 켜진 상태의 ping.
 
 **결론(2.4 GHz 전용):** `docs/plan.md` 위험 표의 "5 GHz" 대응은 **로봇에서는 쓸 수 없다.** 대안은 2.4 GHz 채널 혼잡 확인 또는 5 GHz를 지원하는 USB 어댑터 교체(후자는 장비 구입이 필요해 팀 결정 사항).
+
+## 5. 20.04(Foxy) 재측정 (12/14)
+
+로봇을 제조사 ROS2 이미지(Ubuntu MATE 20.04.4, Foxy, 커널 4.9.277-83)로 다시 설치한 뒤의 값이다. 위 §0~§4는 22.04(Humble) 기준이다. 모터는 제조사 저장소의 원래 `stella_md`(`colcon_ws`)를 썼다. **v2.0 노드와 v2.0 AHRS 수정은 이 OS에 다시 적용하지 않았다.**
+
+| 항목 | 값 | 비고 |
+|---|---|---|
+| OS, `ROS_DISTRO` | Ubuntu 20.04.4 LTS, `foxy` | `lsb_release -d`, `printenv ROS_DISTRO` |
+| 장치 이름 | `/dev/AHRS`→`ttyS1`, `/dev/MW`→`ttyS3`, `/dev/BT`→`ttyS4`는 이미지에 있었음. `/dev/YDLIDAR`는 라이다 USB를 연결하자 `ttyUSB0`로 잡힘 | 라이다를 뽑은 채 시작하면 라이다 노드가 `cannot bind to the specified serial port[/dev/YDLIDAR]`로 종료함 |
+| bringup | `ros2 launch stella_bringup robot.launch.py`가 시작되고 라이다·모터·AHRS·`robot_state_publisher` 노드가 모두 뜸 | 22.04에서 필요했던 launch 파일 이름 수정(`executable` 등)은 쓰지 않았다(제조사 원본 그대로). 모터 구동은 아직 시험하지 않음 |
+| `/scan` | 7.68 Hz, 간격 0.119~0.139 s | 22.04와 같음 |
+| `/odom` | 199.8 Hz, 간격 0.002~0.022 s | 22.04(약 192~200 Hz)와 같음. rosbridge에서는 `throttle_rate` 필요 |
+| `/imu` | 10.0 Hz, 간격 0.097~0.103 s | 22.04와 같음 |
+| CPU (bringup 전체, 한 번 측정) | user 87.7%, system 12.3%, **idle 0%**. `stella_md_node` 약 217%, `stella_ahrs_node` 약 150%, `ydlidar_node` 약 6% | **22.04의 idle 14~40%보다 여유가 없어 보이나 한 번의 측정이라 단정하지 않는다**(3회 평균은 하지 않았다). 같은 시간에 라이다 끊김이 있었으나 라이다만 켜도 끊겨 원인으로 보지 않는다(`docs/robot-troubleshooting.md`) |
+| 메모리 | 총 3711 MiB, 사용 415.8 MiB, available 3131 MiB, 스왑 0 | |
+| CPU 온도 | `thermal_zone0/temp` = 50200 | 단위 미확인(섭씨 50.2도로 추정) |
+| Wi-Fi | 신호 -27 dBm, 절전 `off`(현재 상태) | 재부팅 뒤 `off` 유지 여부는 아직 확인하지 않음 |
+| 로봇→공유기 ping 100회 (간격 0.2초) | 손실 0%, rtt min/avg/max/mdev = 1.155/4.838/26.547/4.302 ms | bringup 전체가 켜진 상태에서 측정 |
+| 시간 동기화 | `System clock synchronized: yes`, NTP service active, 시간대 Asia/Seoul(KST) | 오프셋·지연은 측정하지 않음(`chrony` 여부 미확인) |
+| 라이다 `Failed to get scan` | 20.04에서도 재현. 라이다만 5분에 28줄, bringup 전체 10분(아무 명령 없음)에 45줄(15회, 모두 약 6초 뒤 복구) | `docs/robot-troubleshooting.md` "20.04(Foxy) 재설치 후 재시험" |
+
+미측정: `stella_md` 설정값(`ros2 param dump`가 현재 폴더에 파일로만 저장돼 `wheel_radius`·`axle_length`를 아직 읽지 못함), `cmd_vel` 중단 시 동작(§2)과 모터 구동·방향, `stella_safety`의 Foxy 빌드, rosbridge를 켠 상태의 CPU, CPU 3회 반복 측정, 라이다 15분 연속 시험.
+
+## 6. rosbridge 연결 측정 (12/15, 20.04 Foxy)
+
+파이1(Ubuntu 24.04)에서 로봇의 rosbridge에 접속해 잰 값이다. 모두 **한 번씩 잰 값**이고 반복하지 않았다. 로봇에는 bringup, 안전 노드(`stella_safety`), `scan_relay`, rosbridge 1.1.2(소스 빌드)가 한 벌씩 떠 있었다.
+
+| 항목 | 값 | 비고 |
+|---|---|---|
+| 재부팅 뒤 OS, `ROS_DISTRO` | Ubuntu 20.04.4, `foxy` | |
+| `/scan` (로봇 안) | 7.2 Hz(15초 108개), 재부팅 직후 3.7 Hz → 약 30초 뒤 6.9 Hz | 라이다 정상일 때 |
+| `/scan_reliable` (로봇 안) | `/scan`과 같은 개수 | `scan_relay`가 그대로 재발행 |
+| rosbridge로 받은 `/scan_reliable` | 7.2 Hz, 한 번에 719개 값 중 유효 약 340개 | `throttle_rate` 100 ms. 실제 최소 거리 약 0.32 m |
+| rosbridge로 받은 `/odom`, `/safety_state` | 7.7 Hz, 6.6 Hz | `throttle_rate` 100 ms. `/safety_state`는 로봇 안에서 10 Hz로 나오지만 rosbridge에서 줄어듦. 서버의 끊김 기준(1초)에는 문제없음 |
+| 로봇에 같은 노드가 중복으로 떠 있을 때 | 모든 토픽이 2.4~2.7 Hz, load average 약 20 | 모터 노드 3개, rosbridge 2개. 정리 뒤 위 값으로 회복 |
+| 로봇 CPU (정리 뒤 `top` 한 번) | `stella_md_node` 약 178%, `stella_ahrs_node` 약 111%, rosbridge 약 50%, 안전 노드 약 11%, `scan_relay` 약 20%(재시작 직후), load average 약 10 | bringup 단독 비교값은 이날 재지 않았다 |
+| rosbridge `/scan` 구독 | **받지 못함** | 라이다는 `BEST_EFFORT`, Foxy rosbridge 1.1.2는 `RELIABLE`로 구독해 QoS가 맞지 않음. `scan_relay`로 `/scan_reliable`을 `RELIABLE`로 내보내 해결 |
+| `/estop` (파이1 → rosbridge) | 발동·해제 응답 `success: True`, `mode`가 `estop`→`boot` | 거치대에서 바퀴를 움직이지 않았다(명령 없음) |
+| 라이다 끊김 (재부팅 뒤 약 15분 관찰) | 2회는 약 6.9초 뒤 스스로 복구, 3회째는 9분 넘게 복구 안 됨. USB를 다시 꽂아도 `ydlidar_node`는 계속 `Failed to get scan` | 노드를 다시 시작해야 복구됨(`docs/robot-troubleshooting.md` §1) |
+| 라이다 끊김 (재부팅 뒤 5분 관찰, 2차) | 1회 끊김(7.0초)이 스스로 복구됨. 5분 중 약 7초. 복구 불가 상황은 없었다 | 서버 `pi1_robot`은 끊김 즉시 `lost`, 복구 1초 안에 `ok`. 안전 노드 로그에 끊김·복구가 한 쌍으로 남음. `Failed to get scan` 3줄(끊김 1회). 한 번의 관찰이라 주기나 복구 불가 조건은 단정하지 않는다 |
+| 끊김 때 시스템 반응 | 서버 `pi1_robot`이 끊김 0.5초 뒤 `lost`, 안전 노드는 2초 뒤 전진 차단, 복구 즉시 `ok` | `scan_monitor` 기록(서버 복사본 기준) |
+
+미측정: bringup 단독 CPU 재측정, 라이다 연속 가동 시간, `/scan` 지연(로봇·파이1 시계 차이 때문에 이 값은 신뢰하지 않아 적지 않음), 영상, 접근 제한.
+
+## 7. 안전 노드 거치대 시험과 서버 경유 이동 시험 (12/15)
+
+바퀴를 띄운 상태, 로봇 `stella_safety`(`timeout_s=0.5`, `max_linear=0.2`, `max_angular=1.5`, `front_stop_m=0.25`). 스크립트는 `robot/stella_safety/robot_test/`. 한 번씩 잰 값이고 반복 횟수는 표에 적었다.
+
+### 7.1 안전 노드 (로봇 안에서 `/cmd_vel_auto`를 직접 발행, 서버는 끈 상태)
+
+| 항목 | 결과 | 비고 |
+|---|---|---|
+| 타임아웃 정지 | 마지막 명령 뒤 `/cmd_vel`=0까지 **0.522 / 0.555 / 0.559 초**(유효 3회, 평균 0.545), `mode`는 `ok`→`timeout` | 목표 0.5초 이내에 **약간 못 미침**. 설정 0.5초에 제어 주기(20 Hz) 지연이 더해진 것으로 보이나 따로 검증하지 않았다. 해결 후보: `timeout_s`를 0.45초로 낮추기(규약 A 파라미터라 서버 담당 승인 필요, 아직 안 바꿈) |
+| 비상정지 `/estop` 발동 | 호출 뒤 `/cmd_vel`=0까지 0.02초, `mode=estop`, 응답 `success` | |
+| 비상정지 중 입력 | 0.1 m/s를 1.5초 계속 보내도 `/cmd_vel` 최대 (0.0, 0.0) | 입력 무시 확인 |
+| 비상정지 해제 | 응답 `success`, 이후 0.1 m/s 입력이 `/cmd_vel` 0.1로 나가고 `mode=ok` | 해제 직후 `timeout`을 거치지 않았다(관찰된 범위) |
+| 속도 상한 | 입력 (1.0 m/s, 3.0 rad/s) → `/cmd_vel` 최대 **(0.2, 1.5)** | 상한과 같음 |
+| 라이다 끊김 | 명령을 계속 보내도 `/cmd_vel`=0, `mode=ok`, 안전 노드 로그에 "전진을 막음" | 후진·회전은 시험하지 않음 |
+| 전방 근접 정지 | 정면 최소 거리가 0.25 m 아래로 내려오면 같은 순간(지연 약 0.1초 이내) `/cmd_vel`=0, 물러나면 0.1로 복귀 | 25초, 손으로 시험 |
+| **전방 근접 정지의 틈** | 거리 값이 **약 0.12 m보다 가까워지면 라이다 유효값이 없어져 전방이 `None`이 되고, 그 순간 `/cmd_vel`이 다시 0.1로 돌아옴**(기록에 5번) | `core.py`가 `None`을 "앞이 비었다"로 본다. 손이 계속 같은 자리에 있었는지는 확인하지 못했다. **지면 이동 전에 정해야 함**. 후보: 직전에 0.25 m 안쪽이던 전방이 갑자기 `None`이 되면 일정 시간 차단 유지(안전 코드 변경, 서버 담당 승인) |
+
+### 7.2 서버(파이1) 경유 (판단 대용 `hub/judge_client.py`, `/scan_reliable`을 구독하도록 바꾼 서버 복사본)
+
+| 항목 | 결과 | 비고 |
+|---|---|---|
+| 연결 | `pi1_robot=ok`, `pi1_pi2=ok`, `scan=ok`, `safety=ok`, 실제 전방 거리 표시 | |
+| `POST /api/auto` 시작 | `200 {"enabled": true}` | |
+| 이동 경로(서버→판단→중계기→`/cmd_vel_auto`→안전 노드→모터) | 판단이 `FORWARD`, `odom` 선속도 **0.100 m/s가 약 7.5초 유지** | **판단 복사본(정면 관측 규칙 생략)으로 한 시험.** 저장소 판단 코드로는 아래 7.3 때문에 출발하지 않음 |
+| 브라우저 요청 멈춤 | 4~5초 멈춘 뒤 첫 요청에서 `auto.enabled=false` | 정확한 정지 시각(2초 규정)과 이동 중 정지 시간은 라이다 끊김이 겹쳐 **측정하지 못함** |
+| `POST /api/estop` | 응답 0.06~0.21초, `safety=estop`, 자동 모드 꺼짐. 비상정지 중 `POST /api/auto`는 `409 estop`, 해제하면 `safety=ok` | 이동 중 정지 시간은 라이다 끊김이 겹쳐 분리하지 못함 |
+| 로봇 끊김 중 `POST /api/auto` | `409 robot_lost` | 규약대로 |
+| 판단이 시작을 거절해도 서버 `auto.enabled`가 `true`로 남음 | 화면에서 "켜졌는데 안 움직임"으로 보일 수 있음(`state=IDLE reason=disabled`) | 서버(HSJ)·판단(JSH) 확인 필요 |
+
+### 7.3 판단의 "정면 관측" 규칙과 라이다 X4 스캔 (실측)
+
+저장소의 판단 코드(`hub/judge/scan.py`)는 정면 통로를 왼쪽·가운데·오른쪽 3묶음으로 나누고 **각 묶음의 유효 빔 비율이 `min_valid_ratio`(0.30) 이상**일 때만 "관측됨"으로 본다. 관측되지 않으면 정지한다.
+
+- 실제 라이다(719개 빔, 0.5° 간격)에서 정면 ±6° 안의 유효 빔은 67~71%이지만, 판단이 보는 범위(재시작 확인 거리 0.8 m 기준 ±14°)에서는 벽 폭이 모자라면 한쪽 묶음이 비어 `valid_ratio`가 0.00~0.16, `observed=False`가 된다.
+- 벽 폭이 약 0.6 m인 판을 정면 2 m 앞에 둔 환경에서는 계속 `STOP (obstacle_front)`였다(정면 거리는 2.05 m로 충분했다). 폭 약 0.3 m 판을 1.1 m 앞에 둔 환경도 마찬가지였다. 8 m 이상 트인 방향은 정면 유효 빔이 부족해 같은 결과였다.
+- 이 규칙은 보수적이라 안전하지만, 좁은 시험 환경이나 열린 공간에서는 출발하지 않는다. 시연 장소(복도 폭, 양쪽 벽)에서 맞는지 확인이 필요하다. 판단 담당(JSH)에게 전달할 항목이다.
+
+### 7.4 라이다 끊김 (이날 전체)
+
+- 부팅·재시작 뒤 정상으로 도는 시간은 대략 15~25분이었고, 그 사이 약 1분 간격으로 약 7초 끊겼다가 스스로 복구되는 끊김이 반복됐다. 그 뒤 **복구되지 않는 끊김**(`Failed to get scan`이 계속, 노드는 살아 있음)에 빠졌다. 이날 최소 5회.
+- 복구되지 않을 때 USB를 다시 꽂는 것만으로는 안 되고 bringup 재시작이 필요했다. 어떤 때는 재시작 뒤 시작 단계에서 노드가 종료(`Failed to start scan mode` 또는 `Error initializing YDLIDAR check status`)돼 한 번 더 재시작하거나 USB를 다시 꽂아야 했다.
+- 12/14에는 라이다만 켜도 끊겼다는 기록이 있어 소프트웨어 부하만의 문제는 아닌 것으로 보인다. 케이블·전원(USB 허브) 점검이 필요하다. 원인은 확정하지 못했다.
+

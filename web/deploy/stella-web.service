@@ -1,0 +1,22 @@
+# 파이1이 켜지면 웹 서버와 중계기를 자동으로 시작한다 (web 4.1). install.sh가 @USER@와 @REPO@를 바꿔 설치한다.
+[Unit]
+Description=STELLA web server and relay
+After=network-online.target
+Wants=network-online.target
+# 설정이 틀려 바로 꺼지는 경우에도 계속 다시 시도한다
+StartLimitIntervalSec=0
+
+[Service]
+User=@USER@
+WorkingDirectory=@REPO@
+# STELLA_WEB_TOKEN(토큰)과 STELLA_WEB_ARGS(실행 옵션). 저장소 밖에 있고 root만 읽는다
+EnvironmentFile=/etc/stella-web.env
+Environment=PYTHONUTF8=1 PYTHONUNBUFFERED=1
+ExecStart=@REPO@/.venv/bin/python web/api/stella_web.py $STELLA_WEB_ARGS
+Restart=always
+RestartSec=2
+# 끌 때 로봇에 0을 보낼 시간을 준다
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

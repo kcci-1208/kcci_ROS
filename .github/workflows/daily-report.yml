@@ -1,0 +1,43 @@
+name: daily-report
+
+# 평일(월~금) 아침 Slack #일일보고에 기본 보고를 올린다.
+# 내용: 어제 병합된 PR, 열린 PR과 승인 상태, docs/schedule.md의 오늘 행. 위험·확인할 것 같은 판단 항목은 없다.
+# 토큰은 저장소 Secrets의 SLACK_BOT_TOKEN에만 있다. 값을 출력하지 않는다.
+# 예약 실행은 몇 분~수십 분 늦을 수 있어, 07:35(KST)에 시작해 08:00까지 기다렸다가 올린다.
+# 손으로 돌릴 때(workflow_dispatch)는 기본이 "올리지 않고 본문만 출력"(dry_run)이다.
+on:
+  schedule:
+    - cron: '35 22 * * 0-4'  # UTC 일~목 22:35 = KST 월~금 07:35
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Slack에 올리지 않고 로그에 본문만 출력'
+        type: boolean
+        default: true
+      force:
+        description: '주말·공휴일·기간 밖 검사와 08:00 대기를 건너뜀 (시험용)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: daily-report
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: 일일 보고 만들기·올리기
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          CHANNEL_ID: C0CNM2B593L
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '0' }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force && '1' || '0' }}
+        run: python3 .github/scripts/daily_report.py

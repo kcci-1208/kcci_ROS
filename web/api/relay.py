@@ -180,9 +180,10 @@ class Relay:
         """브라우저의 `GET /api/status`가 왔다. 어느 브라우저인지는 구분하지 않는다 (규약 C-1.0 알려진 한계)."""
         self._browser_t = time.monotonic()
 
-    def _must_stop(self) -> Optional[str]:
-        """자동 모드를 꺼야 하는 이유. 없으면 None."""
-        if not self._cmd_fresh():
+    def _must_stop(self, now: Optional[float] = None) -> Optional[str]:
+        """자동 모드를 꺼야 하는 이유. 없으면 None. `now`는 `output()`과 같은 시각을 쓰기 위해 받는다."""
+        now = time.monotonic() if now is None else now
+        if not self._cmd_fresh(now):
             return f"판단 cmd가 {CMD_TIMEOUT}초 동안 없음"
         if self.link.link_state() != "ok":
             return "로봇 끊김"          # [제안] 라이다가 0.5초 끊긴 경우 포함
@@ -190,12 +191,13 @@ class Relay:
             return "안전 상태 끊김"     # [제안] 안전 노드가 죽었다 살아나도 저절로 다시 출발하지 않게 한다
         if self.link.safety() == "estop":
             return "비상정지"           # [제안] 화면이 아닌 곳에서 발동한 경우 포함
-        if time.monotonic() - self._browser_t > self.browser_timeout_s:
+        if now - self._browser_t > self.browser_timeout_s:
             return f"브라우저 요청이 {self.browser_timeout_s:g}초 동안 없음"
         return None
 
-    def _cmd_fresh(self) -> bool:
-        return time.monotonic() - self._cmd_t <= CMD_TIMEOUT
+    def _cmd_fresh(self, now: Optional[float] = None) -> bool:
+        now = time.monotonic() if now is None else now
+        return now - self._cmd_t <= CMD_TIMEOUT
 
     def link_state(self) -> str:
         """규약 C `links.pi1_pi2` 값: ok / lost / none"""
@@ -218,9 +220,9 @@ class Relay:
                 "person": person if isinstance(person, bool) else None}
 
     # ---- 서버 → 로봇 ----
-    def output(self) -> tuple:
+    def output(self, now: Optional[float] = None) -> tuple:
         """지금 로봇에 보낼 (v, w). 자동 모드이고 판단의 명령이 살아 있을 때만 0이 아니다."""
-        if self.auto and self._ws is not None and self._cmd_fresh():
+        if self.auto and self._ws is not None and self._cmd_fresh(now):
             return self._cmd
         return (0.0, 0.0)
 
@@ -235,11 +237,12 @@ class Relay:
                 pass
             self._wake.clear()
             try:
-                why = self._must_stop() if self.auto else None
+                # 시각은 한 번만 잰다. 따로 재면 0.5초 경계에서 "로봇엔 0, 자동 모드는 켜짐"이 한 주기 생긴다
+                now = time.monotonic()
+                why = self._must_stop(now) if self.auto else None
                 if why:
                     self.auto_off(why)
-                out = self.output()
-                now = time.monotonic()
+                out = self.output(now)
                 if out != last:
                     last, due = out, now + PERIOD       # 값이 바뀌면 바로 보내고 주기를 다시 센다
                     await self.link.send_cmd(*out)

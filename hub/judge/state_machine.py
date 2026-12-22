@@ -55,6 +55,7 @@ class Judge:
         self._restart_armed = False
         self._turn_dir = 0.0
         self.dropped_stale = 0
+        self.last_sensor_drop_reason: str | None = None
 
     def on_enable(self, on: bool, now: float, sync: bool = False) -> None:
         """enable 처리. sync=True는 접속 직후 서버가 상태를 맞추려고 보내는 enable(규약 B-2)이다.
@@ -127,14 +128,32 @@ class Judge:
         """
         t = msg.get("t")
         wall = now if wall_now is None else wall_now
-        if (not _finite(t) or not -self.cfg.clock_skew <= wall - t <= self.cfg.sensor_max_age
-                or (self._message_t is not None and t <= self._message_t)):
+        if not _finite(t):
             self.dropped_stale += 1
+            self.last_sensor_drop_reason = "non_finite_t"
+            return False
+        age = wall - t
+        if age < -self.cfg.clock_skew:
+            self.dropped_stale += 1
+            self.last_sensor_drop_reason = "clock_ahead"
+            return False
+        if age > self.cfg.sensor_max_age:
+            self.dropped_stale += 1
+            self.last_sensor_drop_reason = "too_old"
+            return False
+        if self._message_t is not None and t <= self._message_t:
+            self.dropped_stale += 1
+            self.last_sensor_drop_reason = "non_monotonic_t"
             return False
         scan = msg.get("scan")
         robot_ok = msg.get("robot_ok")
-        if not isinstance(robot_ok, bool) or not _valid_scan(scan):
+        if not isinstance(robot_ok, bool):
+            self.last_sensor_drop_reason = "invalid_robot_ok"
             return False
+        if not _valid_scan(scan):
+            self.last_sensor_drop_reason = "invalid_scan"
+            return False
+        self.last_sensor_drop_reason = None
 
         if not self._sensor_fresh(now):
             self._clear_since = None

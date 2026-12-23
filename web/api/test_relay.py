@@ -134,6 +134,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         async with FakeJudge(self.url) as j:
             j.w = -0.5
             await self.drive(j)
+            self.relay.browser_timeout_s = 10.0     # 2초를 재는 동안 브라우저 끊김(2초) 판정이 끼지 않게 한다
             n = len(self.cmds)
             await asyncio.sleep(2.0)
             got = self.cmds[n:]

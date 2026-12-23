@@ -1,7 +1,7 @@
 """이동 중 타임아웃 정지 시험(/odom 기준). 로봇 안에서, 바퀴를 띄운 상태, 서버·rosbridge를 끈 상태에서 실행한다.
 
 /cmd_vel_auto 로 0.1 m/s를 3초 내서 바퀴를 돌린 뒤 명령을 끊고(마지막 명령 시각 = t0),
-/cmd_vel 이 0이 되기까지와 /odom 속도(실제 바퀴)가 0이 되기까지 걸린 시간을 잰다. 5번 반복한다.
+/cmd_vel 이 0이 되기까지와 /odom 속도 값(명령 되돌림, 바퀴 속도 아님)이 0이 되기까지 걸린 시간을 잰다. 5번 반복한다.
 명령을 끊은 뒤에는 /cmd_vel_auto 를 전혀 내지 않는다(서버가 사라진 상황).
 이동 중 /scan 이 끊기면 전진이 막혀 /cmd_vel 이 일찍 0이 될 수 있어, 그 시도는 따로 표시한다.
 """
@@ -67,7 +67,7 @@ for i in range(1, TRIALS + 1):
         rows.append((t_cmd, t_odom))
     spin(0.5)
 print("== 요약 (유효 %d / %d회)" % (len(rows), TRIALS))
-for idx, name in ((0, "/cmd_vel 0까지"), (1, "/odom(실제 바퀴) 0까지")):
+for idx, name in ((0, "/cmd_vel 0까지"), (1, "/odom 속도 값(명령 되돌림) 0까지")):
     v = [r[idx] for r in rows]
     if v: print("%s: 최소 %.3f / 평균 %.3f / 최대 %.3f 초" % (name, min(v), sum(v)/len(v), max(v)))
 rclpy.shutdown()

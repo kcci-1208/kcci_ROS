@@ -6,7 +6,7 @@
 중단 조건(하나라도 해당하면 비상정지): 이동 1.0 m 이상, 정면 0.18 m 미만, /scan·/odom·/safety_state·/cmd_vel 0.6초 넘게 끊김,
 막힌 뒤에도 0.15 m 넘게 더 나아감, 전체 14초 초과.
 """
-import math, sys, time
+import math, os, sys, time
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
@@ -125,4 +125,13 @@ else:
 print("  최종 정면 %s, 최종 /odom 속도 %.3f" % ("%.3f m" % front_end if front_end is not None else "측정 불가", vend or 0.0))
 print("  출발 때 정면 %.2f m. 줄자로 벽까지 거리를 재서 비교하세요." % front0)
 print("  ※ 줄자: 라이다 앞면에서 벽까지 남은 거리와 출발 지점에서 이동한 거리를 재세요.")
+try:
+    with open(os.path.expanduser("~/ground_stop_last.csv"), "w", encoding="utf-8") as fh:
+        fh.write("시각_s,이동_m,정면_m,cmd_vel,odom_속도\n")
+        for r in rows: fh.write(",".join("" if v is None else "%.3f" % v for v in r) + "\n")
+except OSError as e: print("  (기록 파일 저장 실패: %s)" % e)
+print("  0.1초 간격 기록(1초마다): 시각 이동 정면 /cmd_vel /odom속도  (전체는 ~/ground_stop_last.csv)")
+for r in rows:
+    if abs(r[0] - round(r[0])) < 0.05:
+        print("   %4.1fs  이동%.3f  정면%s  cmd=%s  odom=%s" % (r[0], r[1], "%.2f" % r[2] if r[2] is not None else "-", "%.2f" % r[3] if r[3] is not None else "-", "%.2f" % r[4] if r[4] is not None else "-"))
 estop(False); rclpy.shutdown()

@@ -1,0 +1,128 @@
+"""첫 지면 시험: 정면 벽을 향해 0.1 m/s로 전진하다 안전 노드가 막는 위치와 정지 거리를 잰다.
+
+로봇 안에서 실행한다. 서버·rosbridge를 끈 상태여야 한다(/cmd_vel_auto 발행자가 없어야 시작한다).
+    python3 -u ground_stop.py --check    # 움직이지 않고 시작 조건만 확인한다
+    python3 -u ground_stop.py            # 5초 카운트다운 뒤 전진한다 (Ctrl-C 로 언제든 비상정지)
+중단 조건(하나라도 해당하면 비상정지): 이동 1.0 m 이상, 정면 0.18 m 미만, /scan·/odom·/safety_state·/cmd_vel 0.6초 넘게 끊김,
+막힌 뒤에도 0.15 m 넘게 더 나아감, 전체 14초 초과.
+"""
+import math, sys, time
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String
+from std_srvs.srv import SetBool
+from stella_safety.core import front_min_distance
+
+SPEED = 0.1
+MAX_TRAVEL = 1.0
+ABORT_FRONT = 0.18
+STALE_S = 0.6
+POST_BLOCK_MAX = 0.15
+MAX_TIME = 14.0
+START_MIN, START_MAX = 0.9, 3.0     # 시작할 때 정면 거리 허용 범위(m)
+
+rclpy.init(); n = Node("ground_stop")
+pub = n.create_publisher(Twist, "/cmd_vel_auto", 10)
+st = {"front": None, "front_t": 0.0, "ox": None, "oy": None, "ov": None, "o_t": 0.0, "cv": None, "cv_t": 0.0, "scan_t": 0.0, "state_t": 0.0}
+
+def on_scan(m):
+    st["front"] = front_min_distance(m.ranges, m.angle_min, m.angle_increment, 30.0, m.range_min, m.range_max)
+    st["front_t"] = st["scan_t"] = time.monotonic()
+def on_odom(m):
+    st.update(ox=m.pose.pose.position.x, oy=m.pose.pose.position.y, ov=m.twist.twist.linear.x, o_t=time.monotonic())
+def on_cmd(m): st.update(cv=m.linear.x, cv_t=time.monotonic())
+def on_state(m): st["state_t"] = time.monotonic()
+n.create_subscription(LaserScan, "/scan", on_scan, qos_profile_sensor_data)
+n.create_subscription(Odometry, "/odom", on_odom, 10)
+n.create_subscription(Twist, "/cmd_vel", on_cmd, 10)
+n.create_subscription(String, "/safety_state", on_state, 10)
+cli = n.create_client(SetBool, "/estop")
+
+def spin(sec):
+    end = time.monotonic() + sec
+    while time.monotonic() < end: rclpy.spin_once(n, timeout_sec=0.01)
+
+def estop(on):
+    if not cli.wait_for_service(timeout_sec=2.0): print("!! /estop 서비스 없음"); return
+    f = cli.call_async(SetBool.Request(data=on)); t = time.monotonic()
+    while not f.done() and time.monotonic() - t < 2.0: rclpy.spin_once(n, timeout_sec=0.005)
+
+def finish(msg):
+    print(msg); estop(True); pub.publish(Twist()); spin(1.5); estop(False); rclpy.shutdown(); raise SystemExit(0)
+
+# 노드를 막 켠 직후에는 다른 노드를 찾는 데 시간이 걸린다. 최대 10초까지 /scan·/odom·/estop을 기다린다
+_t = time.monotonic()
+while time.monotonic() - _t < 10.0:
+    rclpy.spin_once(n, timeout_sec=0.05)
+    if st["scan_t"] and st["o_t"] and st["state_t"] and cli.service_is_ready(): break
+spin(1.0)
+now = time.monotonic()
+pubs = n.count_publishers("/cmd_vel_auto") - 1   # 내 발행자는 뺀다
+ok = True
+print("== 시작 조건")
+print("  /cmd_vel_auto 발행자 수: %d (0이어야 함)" % pubs); ok &= pubs == 0
+print("  /scan: %s" % ("정상" if now - st["scan_t"] < STALE_S else "끊김")); ok &= (now - st["scan_t"] < STALE_S)
+print("  /odom: %s" % ("정상" if now - st["o_t"] < STALE_S else "끊김")); ok &= (now - st["o_t"] < STALE_S)
+fr = st["front"]
+print("  정면 거리: %s (%.1f~%.1f m 이어야 함)" % ("%.2f m" % fr if fr is not None else "측정 불가", START_MIN, START_MAX))
+ok &= fr is not None and START_MIN <= fr <= START_MAX
+print("  안전 노드(/safety_state): %s" % ("정상" if now - st["state_t"] < STALE_S else "안 보임")); ok &= (now - st["state_t"] < STALE_S)
+print("  /estop 서비스: %s" % ("있음" if cli.wait_for_service(timeout_sec=2.0) else "없음")); ok &= cli.service_is_ready()
+print("  => %s" % ("시작 가능" if ok else "시작 불가"))
+if "--check" in sys.argv or not ok:
+    rclpy.shutdown(); raise SystemExit(0 if ok else 1)
+
+try:
+    for i in range(5, 0, -1): print("  %d초 뒤 전진 (Ctrl-C = 비상정지)" % i); spin(1.0)
+    ox0, oy0 = st["ox"], st["oy"]; front0 = st["front"]
+    t0 = time.monotonic(); nxt = 0.0; seen_move = False; t_block = None; trav_block = None; front_block = None
+    rows = []; reason = None
+    stat = {"cv_max": -9.0, "t_cmd": None, "ov_max": 0.0, "f_min": 99.0}
+    print("  출발: 정면 %.2f m" % front0)
+    while True:
+        now = time.monotonic()
+        if now >= nxt:
+            t = Twist(); t.linear.x = SPEED; pub.publish(t); nxt = now + 0.05
+        rclpy.spin_once(n, timeout_sec=0.005)
+        trav = math.hypot(st["ox"] - ox0, st["oy"] - oy0)
+        el = now - t0
+        if st["cv"] is not None and st["cv"] > 0.05: seen_move = True
+        if st["cv"] is not None:
+            stat["cv_max"] = max(stat["cv_max"], st["cv"])
+            if st["cv"] > 0.05 and stat["t_cmd"] is None: stat["t_cmd"] = el
+        if st["ov"] is not None: stat["ov_max"] = max(stat["ov_max"], abs(st["ov"]))
+        if st["front"] is not None: stat["f_min"] = min(stat["f_min"], st["front"])
+        if t_block is None and seen_move and st["cv"] is not None and abs(st["cv"]) < 1e-6 and st["cv_t"] > t0:
+            t_block = el; trav_block = trav; front_block = st["front"]
+            print("  막힘: %.2f초, 이동 %.3f m, 정면 %s" % (el, trav, "%.3f m" % front_block if front_block is not None else "측정 불가"))
+        if int(el * 10) != int((el - 0.06) * 10): rows.append((el, trav, st["front"], st["cv"], st["ov"]))
+        if trav >= MAX_TRAVEL: reason = "이동 %.2f m 도달" % trav
+        elif st["front"] is not None and st["front"] < ABORT_FRONT: reason = "정면 %.2f m (< %.2f) 중단" % (st["front"], ABORT_FRONT)
+        elif now - st["scan_t"] > STALE_S: reason = "/scan 끊김"
+        elif now - st["o_t"] > STALE_S: reason = "/odom 끊김"
+        elif now - st["state_t"] > STALE_S: reason = "/safety_state 끊김(안전 노드 확인 불가)"
+        elif now - st["cv_t"] > STALE_S: reason = "/cmd_vel 끊김(안전 노드 확인 불가)"
+        elif t_block is not None and trav - trav_block > POST_BLOCK_MAX: reason = "막힌 뒤에도 %.2f m 더 나아감" % (trav - trav_block)
+        elif el > MAX_TIME: reason = "시간 초과"
+        elif t_block is not None and el - t_block > 3.0: reason = "정상: 막힌 뒤 3초 확인"
+        if reason: break
+except KeyboardInterrupt:
+    finish("!! 사용자 중단 (Ctrl-C): 비상정지")
+
+estop(True); pub.publish(Twist()); spin(1.5)
+trav_end = math.hypot(st["ox"] - ox0, st["oy"] - oy0); front_end = st["front"]; vend = st["ov"]
+print("== 결과 (%s)" % reason)
+print("  /cmd_vel 최대 %.3f (0.1이면 안전 노드가 전진을 통과시킴), 처음 0.05 넘은 시각 %s" % (stat["cv_max"], "%.2f초" % stat["t_cmd"] if stat["t_cmd"] is not None else "없음(처음부터 막힘)"))
+print("  /odom 속도 최대 %.3f, 정면 최솟값 %.3f m, 끝까지 이동 %.3f m(/odom)" % (stat["ov_max"], stat["f_min"], trav_end))
+if t_block is None: print("  안전 노드가 막기 전에 중단됨: 이 시험은 '막힘 확인' 실패")
+else:
+    print("  막힌 시각 %.2f초, 막힌 지점까지 이동 %.3f m, 그때 정면 %s" % (t_block, trav_block, "%.3f m" % front_block if front_block is not None else "측정 불가"))
+    print("  막힌 뒤 더 나아간 거리(관성): %.3f m (최종 이동 %.3f m)" % (trav_end - trav_block, trav_end))
+print("  최종 정면 %s, 최종 /odom 속도 %.3f" % ("%.3f m" % front_end if front_end is not None else "측정 불가", vend or 0.0))
+print("  출발 때 정면 %.2f m. 줄자로 벽까지 거리를 재서 비교하세요." % front0)
+print("  ※ 줄자: 라이다 앞면에서 벽까지 남은 거리와 출발 지점에서 이동한 거리를 재세요.")
+estop(False); rclpy.shutdown()

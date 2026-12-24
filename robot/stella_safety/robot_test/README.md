@@ -18,11 +18,15 @@ python3 -u bench_near.py       # 25초 동안 0.1 m/s를 보내며 정면 가까
 | 스크립트 | 용도 | 조건 |
 |---|---|---|
 | `bench_near_hold.py` | 가깝다가 측정 불가(`None`)가 된 정면에서 전진이 계속 막히는지 (45초) | 바퀴 공중 |
-| `bench_estop_moving.py` | 0.1 m/s로 도는 중 `/estop`을 걸어 정지 시간(서비스, `/cmd_vel`, `/odom`)을 잰다 (5회) | 바퀴 공중, 서버·rosbridge 끔 |
-| `bench_timeout_moving.py` | 0.1 m/s로 도는 중 명령을 끊어 타임아웃 정지 시간(`/cmd_vel`, `/odom`)을 잰다 (5회) | 바퀴 공중, 서버·rosbridge 끔 |
+| `bench_estop_moving.py` | 0.1 m/s로 도는 중 `/estop`을 걸어 정지 시간(서비스, `/cmd_vel`, `/odom` 속도 값)을 잰다 (5회). **`/odom` 속도 값은 명령 되돌림이라 바퀴 정지 시간이 아님** | 바퀴 공중, 서버·rosbridge 끔 |
+| `bench_timeout_moving.py` | 0.1 m/s로 도는 중 명령을 끊어 타임아웃 정지 시간(`/cmd_vel`, `/odom` 속도 값)을 잰다 (5회). **`/odom` 속도 값은 명령 되돌림이라 바퀴 정지 시간이 아님** | 바퀴 공중, 서버·rosbridge 끔 |
 | `dds_watch.py` | 움직임 없이 안전 노드가 ROS 그래프에서 사라지는지 감시 (`python3 -u dds_watch.py 600`, `--cmd`를 붙이면 0.1 m/s 명령을 계속 보냄) | `--cmd`는 바퀴 공중 |
 | `ground_stop.py` | **지면 시험**: 정면 벽을 향해 0.1 m/s로 전진하다 안전 노드가 막는 위치와 정지 거리를 잰다 | **바퀴가 땅에 닿음. 사람이 옆에서 전원을 바로 끌 수 있어야 한다.** `--check`는 움직이지 않고 시작 조건만 본다 |
+| `odom_check.py` | **지면**: 0.1 m/s를 5초 보내고 비상정지해서, 위치(`/odom` pose) 증가와 위치가 멈추는 시각을 잰다 | 바퀴가 땅에 닿음. 정면 0.8 m 이상, 서버·rosbridge 끔 |
+| `speed_sweep.py` | **지면**: 0.05/0.10/0.15/0.20 m/s를 각 3초 보내고 위치·yaw로 실제 속도와 옆 이동을 잰다 (`~/speed_sweep_last.csv`) | 바퀴가 땅에 닿음. 정면 0.8 m 이상, 사람이 옆에서 전원을 끌 수 있어야 함 |
+| `wheel_check.py` | 0.1 m/s를 10초 보내고 엔코더 위치에서 좌우 바퀴 이동·회전수를 환산한다. 상단 `SEND` 값을 30.0으로 바꾸면 30초 (`~/wheel_check_last.csv`) | 바퀴 공중 |
 
 - `ground_stop.py`는 정면이 0.9~3.0 m이고 `/scan`, `/odom`, `/safety_state`, `/estop`이 모두 보일 때만 출발하고, 이동 1.0 m, 정면 0.18 m 미만, 네 토픽 중 하나가 0.6초 넘게 끊기면 비상정지한다.
 - **`ground_stop.py`는 첫 시도(12/22)에서 정지 거리를 재지 못했다**(`docs/robot-troubleshooting.md` 12/22 저녁). 그 뒤에 `/safety_state`·`/cmd_vel` 끊김 중단을 추가했는데, **추가한 뒤에는 한 번도 실행하지 않았다(미검증).**
 
+**12/23 주의**: `/odom`의 속도 값(`twist.linear.x`)은 모터 노드가 받은 명령을 그대로 되돌린 값이다(`docs/baseline.md` §7.6). 바퀴가 실제로 움직였는지는 `/odom`의 위치(`pose`)와 yaw로 판단하고, 이 로봇의 실제 속도는 명령의 약 37%다. 위 `bench_*moving.py`의 `/odom` 정지 시간은 바퀴 근거로 쓰지 않는다.

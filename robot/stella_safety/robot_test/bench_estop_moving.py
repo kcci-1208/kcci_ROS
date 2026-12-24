@@ -1,7 +1,7 @@
 """이동 중 비상정지 시험. 로봇 안에서, 바퀴를 띄운 상태, 서버·rosbridge를 끈 상태에서 실행한다.
 
 /cmd_vel_auto 로 0.1 m/s를 내 바퀴가 돌게 한 뒤 /estop 을 발동해서
-  - 서비스 응답까지, /cmd_vel 이 0이 되기까지, /odom 속도(실제 바퀴)가 0이 되기까지 걸린 시간을 잰다.
+  - 서비스 응답까지, /cmd_vel 이 0이 되기까지, /odom 속도 값(명령 되돌림, 바퀴 속도 아님)이 0이 되기까지 걸린 시간을 잰다.
   - 발동 중에도 0.1 m/s를 계속 보내서 입력이 무시되는지(/cmd_vel 최댓값)를 본다.
 5번 반복하고 마지막에 요약한다. 전방이 막혀 있거나 /scan이 끊겨 있으면(/cmd_vel 이 0.1이 안 됨) 그 시도는 무효로 센다.
 """
@@ -76,6 +76,6 @@ def stat(idx, name):
     v = [r[idx] for r in ok]
     if v: print("%s: 최소 %.3f / 평균 %.3f / 최대 %.3f 초 (%d회)" % (name, min(v), sum(v)/len(v), max(v), len(v)))
 print("== 요약 (유효 %d / %d회)" % (len(ok), TRIALS))
-stat(0, "서비스 응답"); stat(1, "/cmd_vel 0까지"); stat(2, "/odom(실제 바퀴) 0까지")
+stat(0, "서비스 응답"); stat(1, "/cmd_vel 0까지"); stat(2, "/odom 속도 값(명령 되돌림) 0까지")
 if ok: print("발동 중 /cmd_vel 최대: %.3f (0이어야 함)" % max(r[3] for r in ok))
 rclpy.shutdown()

@@ -30,9 +30,18 @@ class JudgeConfig:
     # 라이다 유효 범위 (m). 범위 밖이나 null·NaN·inf는 "측정 불가"로 본다.
     range_min: float = 0.05
     range_max: float = 8.0
-    # 구역 안 유효 빔 비율이 이보다 낮으면 그 구역은 "모름"이다. 정면이 모름이면 정지한다.
-    # 긴 복도에서 정면이 범위 밖(빈 공간)으로 읽히는지는 로봇 녹화로 확인해야 한다.
+    # 구역 안 유효 빔 비율이 이보다 낮으면 그 구역은 "모름"이다. 정면 중앙 묶음은 항상 이 기준을 유지한다.
     min_valid_ratio: float = 0.30
+    # 좌·우 바깥 묶음의 유효 빔 비율 기준. 기본 0.30(기존과 동일)이며, 원시 스캔·영상으로 열린 공간이
+    # 확인된 시험 환경에서만 낮춰 사용한다. 회전(TURN) 중에는 항상 min_valid_ratio를 적용한다.
+    outer_min_valid_ratio: float = 0.30
+    # 바깥 묶음 완화가 실제로 적용된 프레임의 전진 속도 감속 상한 (m/s)
+    outer_low_valid_v_max: float = 0.08
+    # 360° 전체 유효 빔 비율 하한 (라이다 생존 보조 확인용. 정면 관측 검사를 대체하지 않는다)
+    min_scan_valid_ratio: float = 0.15
+    # 직전 스캔에서 정면 하위 구역이 이 거리 이하로 근접했다가 미관측(None)으로 빠지면
+    # 해당 구역에서 stop_dist 이상 유효 재관측이 돌아올 때까지 전진을 차단한다 (near_hold).
+    near_hold_dist: float = 0.50
 
     # 속도
     v_forward: float = 0.10        # 전진 속도 (m/s)
@@ -47,5 +56,13 @@ class JudgeConfig:
     clock_skew: float = 0.10       # 보낸 쪽 시계가 이만큼까지 앞서도 받아들임 (두 파이 시계 차이 [추정, 실측 필요])
     turn_timeout: float = 6.0      # TURN 상한
     clear_confirm: float = 0.30    # 정면이 이만큼 연속으로 비어 있어야 전진 재개
+    clear_confirm_frames: int = 3  # 재개 전 최소 연속 유효 스캔 수 (시간과 함께 검사)
+    clear_confirm_max_gap: float = 0.30  # 연속 확인 중 스캔 간 최대 허용 간격 (초과 시 다시 셈)
     person_max_age: float = 0.50   # 이보다 오래된 사람 판정은 "모름"(null)
     allow_test_turn: bool = False  # 사람이 없는 통제 시험에서만 제자리 회전 허용
+    # 사람 인식 연동 시 True: 1.0 m 이내 장애물 감지 이후 촬영된 유효 person=False가 없으면 TURN 금지·중단
+    require_person_clear_for_turn: bool = False
+    # 통제 시험 전용: 중앙 묶음이 정상이고 장애물이 없을 때 바깥 묶음 단발 미관측 정지에서 자동 재개 허용
+    allow_outer_auto_resume: bool = False
+    # 60초(monotonic) 안에 자동 재개가 이 횟수를 넘으면 채터링 방지로 영구 잠금
+    auto_resume_max_per_min: int = 3

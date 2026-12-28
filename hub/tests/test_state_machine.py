@@ -203,8 +203,10 @@ class StateMachineTest(unittest.TestCase):
             {"t": s.now, "scan": clear, "robot_ok": True}, s.now + 0.2))
         out = s.j.tick(s.now + 0.35)
         self.assertEqual((out.state, out.v, out.w), ("STOP", 0.0, 0.0))
+        # 0.35초 공백 뒤 단 1프레임(총 2프레임)만으로는 재개하지 않고, 연속 확인(3프레임·0.3초) 후 재개한다.
         s.now += 0.35
-        self.assertEqual(s.run(clear).state, "FORWARD")
+        self.assertEqual(s.run(clear).state, "STOP")
+        self.assertEqual(s.run(clear, seconds=0.4).state, "FORWARD")
 
     def test_default_does_not_auto_resume_on_republished_clear_scan(self):
         s = Sim()

@@ -14,48 +14,121 @@ import asyncio
 import json
 import logging
 import os
+import queue
+import threading
 import time
 
 import websockets
 
 from judge import Judge, JudgeConfig, scan_diag
 from protocol_b import VERSION, decode_message, is_hello
+from vision import CpuPersonDetector, DecodedFrame, unpack_frame
 
 log = logging.getLogger("judge_client")
 
 
 class TraceLogger:
-    """실기 지연·수용 여부 분석용 JSONL 기록기 (규약 밖 로컬 로그, 주소·토큰 기록 금지)."""
+    """실기 지연·수용 여부 분석용 JSONL 기록기 (규약 밖 로컬 로그, 주소·토큰 기록 금지).
 
-    def __init__(self, path: str | None):
+    async_flush=True일 때는 단일 백그라운드 스레드가 순서대로 기록하고,
+    flush_interval_s(기본 1초)마다 flush + os.fsync()를 수행해 메인 이벤트 루프를 막지 않는다.
+    """
+
+    def __init__(self, path: str | None, *, async_flush: bool = False,
+                 flush_interval_s: float = 1.0, use_fsync: bool = True):
         self._fp = open(path, "a", encoding="utf-8") if path else None
+        self._async = bool(async_flush and self._fp is not None)
+        self._flush_interval = max(0.05, float(flush_interval_s))
+        self._use_fsync = bool(use_fsync)
+        self._q: queue.Queue[str | None] | None = None
+        self._thread: threading.Thread | None = None
+        if self._async:
+            self._q = queue.Queue()
+            self._thread = threading.Thread(target=self._worker, daemon=True)
+            self._thread.start()
+
+    def _sync_fp(self) -> None:
+        if self._fp is None:
+            return
+        self._fp.flush()
+        if self._use_fsync:
+            try:
+                os.fsync(self._fp.fileno())
+            except OSError:
+                pass
+
+    def _worker(self) -> None:
+        assert self._q is not None and self._fp is not None
+        dirty = False
+        last_sync = time.monotonic()
+        while True:
+            timeout = max(0.05, self._flush_interval - (time.monotonic() - last_sync))
+            try:
+                item = self._q.get(timeout=timeout)
+            except queue.Empty:
+                if dirty:
+                    self._sync_fp()
+                    dirty = False
+                    last_sync = time.monotonic()
+                continue
+            if item is None:
+                if dirty:
+                    self._sync_fp()
+                return
+            self._fp.write(item)
+            dirty = True
+            now = time.monotonic()
+            if now - last_sync >= self._flush_interval:
+                self._sync_fp()
+                dirty = False
+                last_sync = now
 
     def write(self, record: dict) -> None:
         if self._fp is None:
             return
-        self._fp.write(json.dumps(record, ensure_ascii=False) + "\n")
-        self._fp.flush()
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        if self._async and self._q is not None:
+            self._q.put(line)
+        else:
+            self._fp.write(line)
+            self._fp.flush()
 
     def close(self) -> None:
-        if self._fp is not None:
-            self._fp.close()
-            self._fp = None
+        if self._fp is None:
+            return
+        if self._async and self._q is not None and self._thread is not None:
+            self._q.put(None)
+            self._thread.join(timeout=5.0)
+            self._q = None
+            self._thread = None
+        else:
+            self._sync_fp()
+        self._fp.close()
+        self._fp = None
 
 
 class Session:
     """접속 1회 동안의 상태. 접속이 끝나면 버린다."""
 
     def __init__(self, ws, judge: Judge, trace: TraceLogger | None = None,
-                 scan_trace: TraceLogger | None = None):
+                 scan_trace: TraceLogger | None = None, detector=None,
+                 frame_req_retry_s: float = 0.5):
         self.ws = ws
         self.judge = judge
         self.trace = trace
         self.scan_trace = scan_trace
+        self.detector = detector
+        self.frame_req_retry_s = float(frame_req_retry_s)
         self.seq = 0
         self.rx_seq = None
         self.seq_gaps = 0
         self.bad = 0
         self.frame_req = False
+        self._frame_req_inflight = False
+        self._frame_req_sent_mono: float | None = None
+        self._pending_frame: DecodedFrame | None = None
+        self._infer_task: asyncio.Task | None = None
+        self._closed = False
         self.synced = False      # 접속 뒤 첫 enable(상태 동기화)을 받았는가
         self.last_sensor_seq: int | None = None
         self.last_sensor_t: float | None = None
@@ -64,6 +137,12 @@ class Session:
         self._last_state_pair: tuple[str, str] | None = None
         self.frame_rx_count = 0
         self._last_frame_rx_mono: float | None = None
+
+    def close(self) -> None:
+        self._closed = True
+        self._pending_frame = None
+        if self._infer_task is not None and not self._infer_task.done():
+            self._infer_task.cancel()
 
     def _trace(self, record: dict) -> None:
         if self.trace is not None:
@@ -75,17 +154,71 @@ class Session:
         await self.ws.send(json.dumps({**body, "seq": self.seq, "t": tx_wall}))
         return self.seq, tx_wall
 
+    def _schedule_frame(self, frame: DecodedFrame) -> None:
+        """큐 크기 1로 최신 프레임만 보관하고 단일 비동기 워커로 추론을 넘긴다."""
+        if self._closed or self.detector is None:
+            return
+        self._pending_frame = frame
+        if self._infer_task is None or self._infer_task.done():
+            self._infer_task = asyncio.create_task(self._infer_worker())
+
+    async def _infer_worker(self) -> None:
+        while not self._closed and self._pending_frame is not None:
+            frame = self._pending_frame
+            self._pending_frame = None
+            try:
+                person, score = await asyncio.to_thread(self.detector.detect_jpeg, frame.jpeg)
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                log.warning("사람 검출 예외 무시: %s", e.__class__.__name__)
+                person, score = None, None
+            if self._closed:
+                return
+            now = time.monotonic()
+            wall_now = time.time()
+            age = wall_now - frame.capture_t
+            expired = age > self.judge.cfg.person_max_age
+            if not expired:
+                self.judge.on_person(person, frame.capture_t, now, wall_now=wall_now)
+            self._trace({
+                "event": "person_infer",
+                "frame_id": frame.frame_id,
+                "capture_t": frame.capture_t,
+                "age_s": round(age, 6),
+                "expired": expired,
+                "person": None if expired else person,
+                "score": score,
+                "rx_wall_t": wall_now,
+                "rx_mono_t": now,
+            })
+            self._frame_req_inflight = False
+            if self.frame_req and not self._closed and self._pending_frame is None:
+                try:
+                    await self.send({"type": "frame_req", "on": True})
+                    self._frame_req_inflight = True
+                    self._frame_req_sent_mono = time.monotonic()
+                except Exception:
+                    return
+
     def on_message(self, raw) -> None:
         now = time.monotonic()   # 타임아웃은 이쪽 단조 시계, sensor의 t 비교는 벽시계(wall_now)
         wall_now = time.time()
-        # 규약 B의 바이너리 frame은 제어에는 쓰지 않고 수신 시각·길이만 기록한다.
+        # 규약 B v0.2 바이너리 frame: 검출기가 연결돼 있으면 워커로 넘기고, 아니면 기록만 남긴다.
         if isinstance(raw, bytes):
             self.frame_rx_count += 1
             gap_s = round(now - self._last_frame_rx_mono, 6) if self._last_frame_rx_mono is not None else None
             self._last_frame_rx_mono = now
+            decoded = unpack_frame(raw)
             self._trace({"event": "frame_rx", "index": self.frame_rx_count,
                          "bytes": len(raw), "gap_s": gap_s,
+                         "frame_id": decoded.frame_id if decoded else None,
+                         "capture_t": decoded.capture_t if decoded else None,
                          "rx_wall_t": wall_now, "rx_mono_t": now})
+            if self.detector is not None:
+                self._frame_req_inflight = False   # 응답 수신 완료: 추론 중 중복 재요청 방지
+                if decoded is not None:
+                    self._schedule_frame(decoded)
             return
         msg = decode_message(raw)
         if msg is None:
@@ -178,42 +311,58 @@ class Session:
         nxt = time.monotonic()
         while True:
             tick_mono = time.monotonic()
+            # await 중 새 sensor가 들어와도 판단에 쓴 입력 스냅샷이 어긋나지 않도록 먼저 복사한다.
+            snap_seq = self.last_sensor_seq
+            snap_t = self.last_sensor_t
+            snap_rx_mono = self.last_sensor_rx_mono
+            snap_diag = self.last_diag
             out = self.judge.tick(tick_mono)
             cmd_seq, tx_wall = await self.send(out.cmd_msg())
+            cmd_sent_mono = time.monotonic()
             state_seq, _ = await self.send(out.state_msg())
             pair = (out.state, out.reason)
             if pair != self._last_state_pair:
                 self._last_state_pair = pair
                 log.info("상태: %s/%s (front_m=%s, diag=%s)",
                          out.state, out.reason, out.front_m,
-                         self.last_diag["diag_cause"] if self.last_diag else "none")
+                         snap_diag["diag_cause"] if snap_diag else "none")
             self._trace({
                 "event": "tick_tx",
                 "cmd_seq": cmd_seq,
                 "state_seq": state_seq,
                 "tx_wall_t": tx_wall,
                 "tx_mono_t": tick_mono,
-                "last_sensor_seq": self.last_sensor_seq,
-                "last_sensor_t": self.last_sensor_t,
-                "last_sensor_rx_mono_t": self.last_sensor_rx_mono,
+                "cmd_sent_mono_t": cmd_sent_mono,
+                "last_sensor_seq": snap_seq,
+                "last_sensor_t": snap_t,
+                "last_sensor_rx_mono_t": snap_rx_mono,
                 "v": out.v,
                 "w": out.w,
                 "state": out.state,
                 "reason": out.reason,
                 "front_m": out.front_m,
-                "observed": self.last_diag["observed"] if self.last_diag else None,
-                "diag_cause": self.last_diag["diag_cause"] if self.last_diag else None,
+                "observed": snap_diag["observed"] if snap_diag else None,
+                "diag_cause": snap_diag["diag_cause"] if snap_diag else None,
+                "outer_relaxed_used": snap_diag.get("outer_relaxed_used") if snap_diag else None,
+                "scan_alive": snap_diag.get("scan_alive") if snap_diag else None,
             })
             if out.frame_req != self.frame_req:
                 self.frame_req = out.frame_req
                 await self.send({"type": "frame_req", "on": out.frame_req})
+                self._frame_req_inflight = out.frame_req
+                self._frame_req_sent_mono = tick_mono if out.frame_req else None
+            elif (self.detector is not None and self.frame_req and self._frame_req_inflight
+                  and self._frame_req_sent_mono is not None
+                  and tick_mono - self._frame_req_sent_mono >= self.frame_req_retry_s):
+                await self.send({"type": "frame_req", "on": True})
+                self._frame_req_sent_mono = tick_mono
             nxt += period
             await asyncio.sleep(max(0.0, nxt - time.monotonic()))
 
 
-async def handshake(ws, timeout: float = 2.0) -> str:
+async def handshake(ws, timeout: float = 2.0, version: str = VERSION) -> str:
     await ws.send(json.dumps({"type": "hello", "seq": 0, "t": time.time(),
-                              "role": "judge", "version": VERSION}))
+                              "role": "judge", "version": version}))
     try:
         msg = decode_message(await asyncio.wait_for(ws.recv(), timeout))
     except asyncio.TimeoutError:
@@ -221,8 +370,8 @@ async def handshake(ws, timeout: float = 2.0) -> str:
     if not is_hello(msg, "server"):
         log.warning("유효한 서버 hello를 받지 못함")
         return "bad_hello"
-    if msg["version"] != VERSION:
-        log.error("규약 버전이 다름: %s (내 버전 %s). 연결을 끊는다", msg["version"], VERSION)
+    if msg["version"] != version:
+        log.error("규약 버전이 다름: %s (내 버전 %s). 연결을 끊는다", msg["version"], version)
         return "version"
     return "ready"
 
@@ -233,18 +382,19 @@ async def receive_loop(ws, session):
 
 
 async def run_once(url: str, judge: Judge, trace: TraceLogger | None = None,
-                   scan_trace: TraceLogger | None = None) -> str:
+                   scan_trace: TraceLogger | None = None, version: str = VERSION,
+                   detector=None) -> str:
     """한 번 접속해서 끊길 때까지 돈다. 끝난 이유를 돌려준다."""
     async with websockets.connect(url) as ws:
-        status = await handshake(ws)
+        status = await handshake(ws, version=version)
         if status != "ready":
             if trace is not None:
                 trace.write({"event": "lifecycle", "state": "handshake_failed", "reason": status,
                              "wall_t": time.time(), "mono_t": time.monotonic()})
             return status
-        s = Session(ws, judge, trace=trace, scan_trace=scan_trace)
+        s = Session(ws, judge, trace=trace, scan_trace=scan_trace, detector=detector)
         if trace is not None:
-            trace.write({"event": "lifecycle", "state": "connected", "version": VERSION,
+            trace.write({"event": "lifecycle", "state": "connected", "version": version,
                          "wall_t": time.time(), "mono_t": time.monotonic()})
         ticker = asyncio.create_task(s.tick_loop(judge.cfg.tick))
         receiver = asyncio.create_task(receive_loop(ws, s))
@@ -253,6 +403,7 @@ async def run_once(url: str, judge: Judge, trace: TraceLogger | None = None,
             for task in done:
                 task.result()
         finally:
+            s.close()
             s.judge.on_disconnect(time.monotonic())   # 끊긴 순간 가동 중이면 정지 잠금
             ticker.cancel()
             receiver.cancel()
@@ -269,14 +420,16 @@ async def run_once(url: str, judge: Judge, trace: TraceLogger | None = None,
 
 
 async def run(url: str, cfg: JudgeConfig, retry: float = 1.0, once: bool = False,
-              log_jsonl: str | None = None, log_scan: str | None = None) -> None:
+              log_jsonl: str | None = None, log_scan: str | None = None,
+              version: str = VERSION, detector=None, async_log: bool = False) -> None:
     judge = Judge(cfg)                               # 재접속해도 같은 판단 코어를 쓴다
-    trace = TraceLogger(log_jsonl) if log_jsonl else None
-    scan_trace = TraceLogger(log_scan) if log_scan else None
+    trace = TraceLogger(log_jsonl, async_flush=async_log) if log_jsonl else None
+    scan_trace = TraceLogger(log_scan, async_flush=async_log) if log_scan else None
     try:
         while True:
             try:
-                why = await run_once(url, judge, trace=trace, scan_trace=scan_trace)
+                why = await run_once(url, judge, trace=trace, scan_trace=scan_trace,
+                                     version=version, detector=detector)
             except (OSError, websockets.ConnectionClosed, websockets.InvalidHandshake) as e:
                 why = f"error: {e.__class__.__name__}"
             log.info("연결 끝 (%s)", why)
@@ -294,6 +447,20 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--url", default=os.environ.get("JUDGE_SERVER_URL", "ws://127.0.0.1:8765"))
     ap.add_argument("--once", action="store_true", help="끊기면 재접속하지 않고 끝냄")
+    ap.add_argument("--protocol-version", default=VERSION,
+                    help=f"규약 B 버전 (기본 {VERSION}, 영상 중계 연동 시 B-0.2)")
+    ap.add_argument("--outer-min-valid-ratio", type=float, default=0.30,
+                    help="열린 공간이 사전 확인된 시험 환경용 좌·우 바깥 묶음 유효율 기준 (기본 0.30)")
+    ap.add_argument("--allow-outer-auto-resume", action="store_true",
+                    help="통제 시험 전용: 중앙 정상+바깥 단발 미관측 정지 시 자동 재개 허용")
+    ap.add_argument("--allow-test-turn", action="store_true",
+                    help="통제 시험 전용: 제자리 회전 회피 허용 (기본 꺼짐)")
+    ap.add_argument("--person-model", default=None,
+                    help="CPU 사람 검출 TFLite 모델 경로 (지정 시 바이너리 frame 검출 활성화)")
+    ap.add_argument("--person-score", type=float, default=0.5,
+                    help="사람 검출 점수 기준 (기본 0.5)")
+    ap.add_argument("--no-rotate", action="store_true",
+                    help="영상 180도 회전을 하지 않음 (기본 180도 회전)")
     ap.add_argument("--log-jsonl", default=None,
                     help="지연·수용 여부·스캔 진단 분석용 JSONL 기록 파일 경로 (선택)")
     ap.add_argument("--log-scan", default=None,
@@ -302,9 +469,25 @@ def main() -> None:
     a = ap.parse_args()
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
+    detector = None
+    if a.person_model:
+        detector = CpuPersonDetector(a.person_model, score_threshold=a.person_score,
+                                     rotate_180=not a.no_rotate)
+    cfg = JudgeConfig(
+        outer_min_valid_ratio=a.outer_min_valid_ratio,
+        allow_outer_auto_resume=a.allow_outer_auto_resume,
+        allow_test_turn=a.allow_test_turn,
+        require_person_clear_for_turn=detector is not None,
+    )
+    if (a.outer_min_valid_ratio < cfg.min_valid_ratio
+            or a.allow_outer_auto_resume or a.allow_test_turn or detector is not None):
+        log.info("시험/확장 옵션 활성: protocol=%s outer_min_valid_ratio=%.2f "
+                 "allow_outer_auto_resume=%s allow_test_turn=%s person_detector=%s",
+                 a.protocol_version, cfg.outer_min_valid_ratio,
+                 cfg.allow_outer_auto_resume, cfg.allow_test_turn, detector is not None)
     try:
-        asyncio.run(run(a.url, JudgeConfig(), once=a.once,
-                        log_jsonl=a.log_jsonl, log_scan=a.log_scan))
+        asyncio.run(run(a.url, cfg, once=a.once, log_jsonl=a.log_jsonl, log_scan=a.log_scan,
+                        version=a.protocol_version, detector=detector, async_log=True))
     except KeyboardInterrupt:
         pass
 

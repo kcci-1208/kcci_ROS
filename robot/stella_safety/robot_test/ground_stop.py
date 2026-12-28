@@ -28,10 +28,12 @@ START_MIN, START_MAX = 0.5, 1.15     # 시작할 때 정면 거리 허용 범위
 rclpy.init(); n = Node("ground_stop")
 pub = n.create_publisher(Twist, "/cmd_vel_auto", 10)
 st = {"front": None, "front_t": 0.0, "ox": None, "oy": None, "ov": None, "o_t": 0.0, "cv": None, "cv_t": 0.0, "scan_t": 0.0, "state_t": 0.0, "oyaw": None, "iyaw": None, "mode": "?", "age": None}
+fronts = []   # 최근 정면 거리(출발 기준 거리를 중앙값으로 잡기 위함)
 
 def on_scan(m):
     st["front"] = front_min_distance(m.ranges, m.angle_min, m.angle_increment, 30.0, m.range_min, m.range_max)
     st["front_t"] = st["scan_t"] = time.monotonic()
+    if st["front"] is not None: fronts.append(st["front"]); del fronts[:-9]
 def on_odom(m):
     q = m.pose.pose.orientation
     st.update(ox=m.pose.pose.position.x, oy=m.pose.pose.position.y, ov=m.twist.twist.linear.x, o_t=time.monotonic(), oyaw=math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z)))
@@ -85,7 +87,7 @@ if "--check" in sys.argv or not ok:
 
 try:
     for i in range(5, 0, -1): print("  %d초 뒤 전진 (Ctrl-C = 비상정지)" % i); spin(1.0)
-    ox0, oy0 = st["ox"], st["oy"]; front0 = st["front"]
+    ox0, oy0 = st["ox"], st["oy"]; front0 = sorted(fronts)[len(fronts) // 2]   # 스캔 한 번의 튄 값으로 "지면 아님" 오판이 난 적이 있다(12/28)
     t0 = time.monotonic(); nxt = 0.0; seen_move = False; t_block = None; trav_block = None; front_block = None; mode_block = None; age_block = None
     rows = []; reason = None; last_row = -1.0; yaw0 = st["oyaw"]; iyaw0 = st["iyaw"]
     stat = {"cv_max": -9.0, "t_cmd": None, "ov_max": 0.0, "f_min": 99.0}

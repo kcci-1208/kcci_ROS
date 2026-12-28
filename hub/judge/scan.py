@@ -10,10 +10,31 @@ class SectorReading:
     min_m: float | None      # 구역 안 유효 빔의 최솟값. 유효 빔이 없으면 None
     valid_ratio: float       # 구역 안 빔 중 유효 빔 비율 (0~1)
     observed: bool           # valid_ratio가 설정 기준 이상인가
+    # 정면 통로 확장 진단 필드 (일반 구역은 기본값 유지)
+    stop_observed: bool | None = None
+    clear_observed: bool | None = None
+    clear_strict_observed: bool | None = None
+    center_observed: bool = True
+    outer_relaxed_used: bool = False
+    scan_alive: bool = True
+    stop_sub_ratios: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    stop_sub_mins: tuple[float | None, float | None, float | None] = (None, None, None)
 
-    def clear_beyond(self, dist: float) -> bool:
-        """구역이 관측됐고 가장 가까운 물체가 dist 이상 떨어져 있으면 True."""
-        return self.observed and (self.min_m is None or self.min_m >= dist)
+    def clear_beyond(self, dist: float, *, mode: str = "strict") -> bool:
+        """구역이 관측됐고 가장 가까운 물체가 dist 이상 떨어져 있으면 True.
+
+        mode:
+          - "strict": 기존 observed (stop·clear 모두 충족)
+          - "stop": 전진 유지용 (stop_dist 구간 관측만 요구)
+          - "clear": 정지 후 재개용 (stop·clear 구간 모두 요구)
+        """
+        if mode == "stop" and self.stop_observed is not None:
+            obs = self.stop_observed
+        elif mode == "clear" and self.clear_observed is not None:
+            obs = self.clear_observed
+        else:
+            obs = self.observed
+        return obs and (self.min_m is None or self.min_m >= dist)
 
 
 def _wrap(angle: float) -> float:
@@ -41,52 +62,109 @@ def sector(scan: dict, center: float, half: float, cfg: JudgeConfig) -> SectorRe
                          total > 0 and ratio >= cfg.min_valid_ratio)
 
 
-def _coverage(scan: dict, look: float, cfg: JudgeConfig) -> float:
-    """정면 |각| <= look 범위의 관측 비율.
+def scan_alive(scan: dict, cfg: JudgeConfig) -> bool:
+    """360° 전체 유효 빔 비율로 라이다 생존 여부를 보조 확인한다(정면 관측 대체 아님)."""
+    ranges = scan["ranges"]
+    if not ranges:
+        return False
+    valid_n = sum(1 for r in ranges if _valid(r, cfg))
+    return (valid_n / len(ranges)) >= cfg.min_scan_valid_ratio
 
-    범위를 오른쪽·가운데·왼쪽 3묶음으로 나누고, 각 묶음의 유효 빔 수를 "기대 빔 수"
-    (묶음 폭 / angle_step)로 나눈다. 받은 빔이 아니라 기대 빔 기준이라 잘려서 온 스캔도
-    빠진 각도만큼 관측이 모자란 것으로 센다. 받은 빔이 범위 양 끝까지 닿지 않으면 0을 돌려준다.
-    """
+
+def _coverage_split(scan: dict, look: float, cfg: JudgeConfig) -> tuple[
+    tuple[float, float, float],
+    tuple[float | None, float | None, float | None],
+    bool,
+    bool,
+    bool,
+]:
+    """정면 |각| <= look을 우(0)·중(1)·좌(2) 3묶음으로 나눠 비율·최소거리·충족 여부를 구한다."""
     angle_min = float(scan["angle_min"])
-    step = abs(float(scan["angle_step"]))
+    raw_step = float(scan["angle_step"])
+    step = abs(raw_step)
     if step > cfg.max_angle_step:
-        return 0.0                                   # 너무 성긴 스캔: 빔 몇 개로 통로를 판단하지 않음
+        return (0.0, 0.0, 0.0), (None, None, None), False, False, False
     good = [0, 0, 0]
+    mins: list[float | None] = [None, None, None]
     lo = hi = None
     for i, r in enumerate(scan["ranges"]):
-        ang = _wrap(angle_min + i * float(scan["angle_step"]))
+        ang = _wrap(angle_min + i * raw_step)
         if abs(ang) > look + step:
             continue
         lo = ang if lo is None else min(lo, ang)
         hi = ang if hi is None else max(hi, ang)
         if abs(ang) <= look and _valid(r, cfg):
-            good[0 if ang < -look / 3 else (2 if ang > look / 3 else 1)] += 1
+            idx = 0 if ang < -look / 3 else (2 if ang > look / 3 else 1)
+            good[idx] += 1
+            rv = float(r)
+            mins[idx] = rv if mins[idx] is None else min(mins[idx], rv)
     if lo is None or lo > -look + step or hi < look - step:
-        return 0.0                                   # 범위 끝까지 빔이 안 옴 (잘린 스캔)
+        return (0.0, 0.0, 0.0), (None, None, None), False, False, False
     expected = max(1.0, (2 * look / 3) / step)
-    return min(min(1.0, g / expected) for g in good)
+    ratios = (min(1.0, good[0] / expected),
+              min(1.0, good[1] / expected),
+              min(1.0, good[2] / expected))
+    center_ok = ratios[1] >= cfg.min_valid_ratio
+    outer_thr = min(cfg.min_valid_ratio, max(0.0, cfg.outer_min_valid_ratio))
+    ok_strict = all(rt >= cfg.min_valid_ratio for rt in ratios)
+    ok_relaxed = center_ok and ratios[0] >= outer_thr and ratios[2] >= outer_thr
+    return ratios, (mins[0], mins[1], mins[2]), ok_strict, ok_relaxed, center_ok
 
 
-def front_corridor(scan: dict, cfg: JudgeConfig) -> SectorReading:
+def _coverage(scan: dict, look: float, cfg: JudgeConfig) -> float:
+    """정면 |각| <= look 범위의 최소 관측 비율 (우·중·좌 3묶음 최솟값)."""
+    ratios, _, _, _, _ = _coverage_split(scan, look, cfg)
+    return min(ratios)
+
+
+def front_corridor(scan: dict, cfg: JudgeConfig, *, allow_outer_relax: bool = True) -> SectorReading:
     """차체 폭 통로(x>0, |y|<=half_width) 안 물체까지의 앞쪽 거리(x)와 통로 관측 여부.
 
-    관측 여부: 통로를 정지 거리(stop_dist)까지 지나는 빔 범위(|각| <= atan(half_width/stop_dist))와
-    재시작 확인 거리(clear_dist)까지 지나는 범위를 각각 검사해(_coverage), 둘 다
-    min_valid_ratio 이상이어야 한다. valid_ratio는 둘 중 낮은 값이다.
+    - stop_observed: 정지 거리(stop_dist) 범위 관측 여부 (전진 유지 판단용)
+    - clear_observed: stop_dist + 재시작 확인 거리(clear_dist) 범위 모두 관측 여부 (정지 후 재개용)
+    - 중앙 묶음은 항상 min_valid_ratio 이상을 요구하며, 좌·우 바깥 묶음만 allow_outer_relax와
+      outer_min_valid_ratio 설정에 따라 완화할 수 있다.
     """
-    ratio = min(_coverage(scan, math.atan2(cfg.half_width, cfg.stop_dist), cfg),
-                _coverage(scan, math.atan2(cfg.half_width, cfg.clear_dist), cfg))
+    stop_ratios, stop_mins, stop_strict, stop_relaxed, stop_center_ok = _coverage_split(
+        scan, math.atan2(cfg.half_width, cfg.stop_dist), cfg)
+    clear_ratios, _, clear_strict, clear_relaxed, clear_center_ok = _coverage_split(
+        scan, math.atan2(cfg.half_width, cfg.clear_dist), cfg)
+    alive = scan_alive(scan, cfg)
+    use_relax = allow_outer_relax and cfg.outer_min_valid_ratio < cfg.min_valid_ratio
+    stop_obs = alive and (stop_relaxed if use_relax else stop_strict)
+    clear_obs = alive and stop_obs and (clear_relaxed if use_relax else clear_strict)
+    clear_strict_obs = alive and stop_strict and clear_strict
+    outer_relaxed_used = use_relax and alive and (
+        ((not stop_strict) and stop_relaxed) or ((not clear_strict) and clear_relaxed)
+    )
+    ratio = min(min(stop_ratios), min(clear_ratios))
     angle_min = float(scan["angle_min"])
     step = float(scan["angle_step"])
     xs = []
+    sub_mins = list(stop_mins)
     for i, r in enumerate(scan["ranges"]):
         ang = _wrap(angle_min + i * step)
         if _valid(r, cfg) and abs(ang) < math.pi / 2:
-            x, y = r * math.cos(ang), r * math.sin(ang)
+            rv = float(r)
+            x, y = rv * math.cos(ang), rv * math.sin(ang)
             if abs(y) <= cfg.half_width:
                 xs.append(x)
-    return SectorReading(min(xs) if xs else None, ratio, ratio > 0 and ratio >= cfg.min_valid_ratio)
+                # ±21.8° 밖이지만 차체 폭 통로 안 근접 물체도 해당 좌·중·우 near_hold에 반영
+                b = 0 if y < -cfg.half_width / 3 else (2 if y > cfg.half_width / 3 else 1)
+                sub_mins[b] = rv if sub_mins[b] is None else min(sub_mins[b], rv)
+    return SectorReading(
+        min(xs) if xs else None,
+        ratio,
+        clear_obs,
+        stop_observed=stop_obs,
+        clear_observed=clear_obs,
+        clear_strict_observed=clear_strict_obs,
+        center_observed=stop_center_ok and clear_center_ok,
+        outer_relaxed_used=outer_relaxed_used,
+        scan_alive=alive,
+        stop_sub_ratios=stop_ratios,
+        stop_sub_mins=(sub_mins[0], sub_mins[1], sub_mins[2]),
+    )
 
 
 def nearest(scan: dict, cfg: JudgeConfig) -> SectorReading:
@@ -168,6 +246,11 @@ def scan_diag(scan: dict, cfg: JudgeConfig) -> dict:
         "invalid_other_count": n_beams - valid_count - none_count,
         "front_m": round(front.min_m, 4) if front.min_m is not None else None,
         "observed": front.observed,
+        "stop_observed": front.stop_observed,
+        "clear_observed": front.clear_observed,
+        "center_observed": front.center_observed,
+        "outer_relaxed_used": front.outer_relaxed_used,
+        "scan_alive": front.scan_alive,
         "stop": stop_d,
         "clear": clear_d,
         "left_m": round(left.min_m, 4) if left.min_m is not None else None,

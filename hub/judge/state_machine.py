@@ -51,6 +51,14 @@ class Judge:
         self.last_refusal: str | None = None     # 마지막으로 시작을 거절한 이유 (로그용, 규약 밖)
         self._since = 0.0
         self._clear_since: float | None = None
+        self._clear_frames = 0
+        self._last_clear_rx: float | None = None
+        self._near_seen = [False, False, False]       # 정면 우·중·좌 직전 근접 여부
+        self._near_hold = [False, False, False]       # 근접 뒤 미관측(None) 차단 유지
+        self._outer_pause = False                     # 바깥 묶음 단발 미관측 일시 정지 여부
+        self._pending_obstacle_stop = False           # 두 tick 사이에 감지된 정지 거리 안 장애물 기록
+        self._auto_resume_times: list[float] = []     # 최근 60초(monotonic) 자동 재개 시각
+        self._obstacle_since_mono: float | None = None  # 1.0 m 이내 장애물 감지 시작 시각(monotonic)
         self._restart_required = False
         self._restart_armed = False
         self._turn_dir = 0.0
@@ -74,10 +82,11 @@ class Judge:
         if not on:
             self.enabled = False
             self._start_wait_until = None
+            self._outer_pause = False
             if self._restart_required:
                 self._restart_armed = True
             else:
-                self._clear_since = None
+                self._reset_clear()
             self._enter(IDLE, "disabled", now)
             return
 
@@ -94,6 +103,7 @@ class Judge:
         first = not self._restart_required
         self._restart_required = False
         self._restart_armed = False
+        self._outer_pause = False
         self.enabled = True
         self.last_refusal = None
         if first and not self._sensor_fresh(now):
@@ -109,6 +119,8 @@ class Judge:
             return "estop"
         if self._current_person(now) is True:
             return "person"
+        if any(self._near_hold):
+            return "front_not_clear"
         if self._restart_required:
             if not fresh:
                 return "sensor_not_fresh"
@@ -156,7 +168,7 @@ class Judge:
         self.last_sensor_drop_reason = None
 
         if not self._sensor_fresh(now):
-            self._clear_since = None
+            self._reset_clear()
             waiting = self._start_wait_until is not None
             if waiting and now >= self._start_wait_until:
                 self._start_wait_until = None            # 첫 sensor 대기 기한이 지난 뒤 도착: 잠금
@@ -166,6 +178,13 @@ class Judge:
 
         self._scan = scan
         self._sectors = read_sectors(scan, self.cfg)
+        front = self._sectors[0]
+        self._update_near_hold(front)
+        if front.min_m is not None and front.min_m <= self.cfg.frame_req_dist:
+            if self._obstacle_since_mono is None:
+                self._obstacle_since_mono = now
+        else:
+            self._obstacle_since_mono = None
         self._robot_ok = robot_ok
         self._estop = msg.get("safety") == "estop"
         self._sensor_rx = now
@@ -176,12 +195,44 @@ class Judge:
             was_running = self.enabled
             self.enabled = False
             self._hold(IDLE, "disabled" if self._estop else "robot_lost", now, latch=was_running)
-        elif self._sectors[0].clear_beyond(self.cfg.clear_dist):
-            if self._clear_since is None:
-                self._clear_since = now
         else:
-            self._clear_since = None
+            # 두 tick 사이에 잠깐 들어온 정지 거리 안 장애물도 건너뛰지 않도록 즉시 반영한다.
+            if self.enabled and front.min_m is not None and front.min_m < self.cfg.stop_dist:
+                if self._outer_pause or not self.cfg.allow_test_turn:
+                    self._hold(STOP, "obstacle_front", now)
+                elif self.state in (IDLE, FORWARD):
+                    self._pending_obstacle_stop = True
+            if not any(self._near_hold) and front.clear_beyond(self.cfg.clear_dist, mode="clear"):
+                if (self._clear_since is None
+                        or (self._last_clear_rx is not None
+                            and now - self._last_clear_rx > self.cfg.clear_confirm_max_gap)):
+                    self._clear_since = now
+                    self._clear_frames = 1
+                else:
+                    self._clear_frames += 1
+                self._last_clear_rx = now
+            else:
+                self._reset_clear()
         return True
+
+    def _update_near_hold(self, front: SectorReading) -> None:
+        """정면 우·중·좌 하위 구역별 근접 뒤 미관측(None) 사각 차단을 갱신한다."""
+        near_d = max(self.cfg.near_hold_dist, self.cfg.stop_dist)
+        for i in range(3):
+            ratio = front.stop_sub_ratios[i]
+            sub_min = front.stop_sub_mins[i]
+            if sub_min is not None and sub_min <= near_d:
+                self._near_seen[i] = True
+            elif ratio >= self.cfg.min_valid_ratio and (sub_min is None or sub_min >= self.cfg.stop_dist):
+                self._near_seen[i] = False
+                self._near_hold[i] = False
+            elif self._near_seen[i] and ratio < self.cfg.min_valid_ratio:
+                self._near_hold[i] = True
+
+    def _reset_clear(self) -> None:
+        self._clear_since = None
+        self._clear_frames = 0
+        self._last_clear_rx = None
 
     def on_disconnect(self, now: float) -> None:
         """서버와의 연결이 끊긴 순간. 가동 중이면 바로 정지 잠금을 건다.
@@ -190,7 +241,8 @@ class Judge:
         가동 중 장애로 잠가 둔다(운영자가 끄고 다시 켜야 하며, 그때 전방 연속 확인을 요구한다).
         """
         self._start_wait_until = None
-        self._clear_since = None
+        self._reset_clear()
+        self._outer_pause = False
         self._restart_armed = False                  # 이전 연결에서 받은 재시작 준비는 무효
         if self.enabled:
             self._hold(STOP, "link_lost", now)
@@ -218,7 +270,7 @@ class Judge:
         if self._sensor_fresh(now):
             front, left, right = self._sectors
         else:
-            self._clear_since = None
+            self._reset_clear()
 
         if self.enabled:
             if front is None:
@@ -233,6 +285,8 @@ class Judge:
                 self._step(front, left, right, now)
 
         v = max(0.0, min(cfg.v_forward, cfg.v_max, 0.15)) if self.state == FORWARD else 0.0
+        if self.state == FORWARD and front is not None and front.outer_relaxed_used:
+            v = min(v, max(0.0, cfg.outer_low_valid_v_max))
         w = self._turn_dir * max(0.0, min(cfg.w_turn, cfg.w_max, 1.0)) if self.state == TURN else 0.0
         frame_req = (self.enabled and front is not None and front.min_m is not None
                      and front.min_m <= cfg.frame_req_dist)
@@ -242,10 +296,26 @@ class Judge:
     def _step(self, front: SectorReading, left: SectorReading, right: SectorReading,
               now: float) -> None:
         cfg = self.cfg
+        near_blocked = any(self._near_hold)
 
         if self.state in (IDLE, FORWARD):
-            if not front.clear_beyond(cfg.stop_dist):
-                if cfg.allow_test_turn and front.observed:
+            pending_obs = self._pending_obstacle_stop
+            self._pending_obstacle_stop = False
+            if not front.scan_alive or near_blocked:
+                self._hold(STOP, "obstacle_front", now)
+                return
+            stop_clear = (not pending_obs) and front.clear_beyond(cfg.stop_dist, mode="stop")
+            if not stop_clear:
+                is_outer_only_unobs = (
+                    self.state == FORWARD
+                    and cfg.allow_outer_auto_resume
+                    and front.center_observed
+                    and (front.min_m is None or front.min_m >= cfg.stop_dist)
+                )
+                if is_outer_only_unobs:
+                    self._outer_pause = True
+                    self._enter(STOP, "obstacle_front", now)
+                elif cfg.allow_test_turn and front.clear_observed:
                     self._enter(STOP, "obstacle_front", now)
                 else:
                     self._hold(STOP, "obstacle_front", now)
@@ -254,11 +324,34 @@ class Judge:
             return
 
         if self.state == STOP:
-            if not front.observed:
+            if not front.scan_alive or near_blocked:
+                self._outer_pause = False
                 self._hold(STOP, "obstacle_front", now)
-            elif front.clear_beyond(cfg.clear_dist):
+                return
+            if self._outer_pause:
+                if not front.center_observed or (front.min_m is not None and front.min_m < cfg.stop_dist):
+                    self._outer_pause = False
+                    self._hold(STOP, "obstacle_front", now)
+                elif front.clear_beyond(cfg.clear_dist, mode="clear") and self._clear_confirmed():
+                    self._auto_resume_times = [t for t in self._auto_resume_times if now - t <= 60.0]
+                    if len(self._auto_resume_times) >= cfg.auto_resume_max_per_min:
+                        self._outer_pause = False
+                        self._hold(STOP, "obstacle_front", now)
+                    else:
+                        self._auto_resume_times.append(now)
+                        self._outer_pause = False
+                        self._enter(FORWARD, "none", now)
+                return
+            if not front.clear_observed:
+                self._hold(STOP, "obstacle_front", now)
+            elif front.clear_beyond(cfg.clear_dist, mode="clear"):
                 if self._clear_confirmed():
                     self._enter(FORWARD, "none", now)
+            elif not front.clear_strict_observed:
+                # 회전 진입 시에도 바깥 완화를 허용하지 않는다(엄격 관측 필요)
+                self._hold(STOP, "obstacle_front", now)
+            elif not self._person_clear_for_turn(now):
+                self.reason = "obstacle_front"
             elif not self._turn_space_clear(left, right):
                 self.reason = "no_free_space"
             else:
@@ -267,12 +360,25 @@ class Judge:
             return
 
         if self.state == TURN:
+            # 회전 중에는 바깥 묶음이 곧 정면이 되므로 완화를 허용하지 않는다(엄격 관측 필요)
+            turn_front_ok = front.scan_alive and not near_blocked and bool(front.clear_strict_observed)
             if now - self._since >= cfg.turn_timeout:
                 self._hold(STOP, "turn_timeout", now)
-            elif not front.observed or not self._turn_space_clear(left, right):
+            elif not turn_front_ok or not self._turn_space_clear(left, right):
                 self._hold(STOP, "no_free_space", now)
+            elif not self._person_clear_for_turn(now):
+                self._enter(STOP, "obstacle_front", now)
             elif self._clear_confirmed():
                 self._enter(FORWARD, "none", now)
+
+    def _person_clear_for_turn(self, now: float) -> bool:
+        if not self.cfg.require_person_clear_for_turn:
+            return True
+        if self._current_person(now) is not False or self._person_seen is None:
+            return False
+        if self._obstacle_since_mono is not None and self._person_seen < self._obstacle_since_mono:
+            return False
+        return True
 
     def _turn_space_clear(self, left: SectorReading, right: SectorReading) -> bool:
         if not self.cfg.allow_test_turn:
@@ -286,10 +392,13 @@ class Judge:
         return self._sensor_rx is not None and 0 <= now - self._sensor_rx < self.cfg.sensor_timeout
 
     def _clear_confirmed(self) -> bool:
-        # B의 메시지 송신 시각으로만 중복을 거른다. 파이1이 새 메시지에
-        # 같은 라이다 취득값을 실어 보내는 경우는 현 규약으로 구별할 수 없다.
-        return (self._clear_since is not None and self._sensor_rx > self._clear_since
-                and self._sensor_rx - self._clear_since >= self.cfg.clear_confirm)
+        # B의 메시지 송신 시각·연속 수신 수·간격으로 확인한다. 파이1이 새 메시지에
+        # 같은 라이다 취득값을 실어 보내는 경우는 현 규약(취득 ID 없음)으로 구별할 수 없다.
+        return (self._clear_since is not None
+                and self._sensor_rx is not None
+                and self._sensor_rx > self._clear_since
+                and self._sensor_rx - self._clear_since >= self.cfg.clear_confirm
+                and self._clear_frames >= self.cfg.clear_confirm_frames)
 
     def _current_person(self, now: float) -> bool | None:
         if self._person_seen is None or now - self._person_seen > self.cfg.person_max_age:
@@ -301,7 +410,8 @@ class Judge:
         if self.enabled if latch is None else latch:
             self._restart_required = True
             self._restart_armed = False
-        self._clear_since = None
+        self._outer_pause = False
+        self._reset_clear()
         self._enter(state, reason, now)
 
     def _enter(self, state: str, reason: str, now: float) -> None:

@@ -56,9 +56,10 @@ class Config:
     cmd_timeout_s: float = 0.5   # 원본 stella_safety timeout_s
     max_linear: float = 0.2      # [미정] 0.2 m/s 제안
     max_angular: float = 1.5     # 원본 max_angular
-    scan_points: int = 360       # [미정] 스캔을 줄여 보낼지 결정 필요
-    range_min: float = 0.12      # [미정] 라이다 실측 전
-    range_max: float = 8.0       # [미정] 라이다 실측 전
+    scan_points: int = 719       # 12/23 로봇 녹화 실측. 각도 -π~π, 간격 2π/719
+    range_min: float = 0.01      # 12/23 로봇 녹화의 메시지 값
+    range_max: float = 16.0      # 12/23 로봇 녹화의 메시지 값
+    blind_m: float = 0.12        # 이보다 가까우면 측정 안 됨. 녹화에 0.12 m 미만인 값이 없다
     front_wall_m: float = 2.0    # [제안] 가상 복도: 시작 위치에서 앞 벽까지
     half_width_m: float = 0.8    # [제안] 가상 복도: 가운데에서 양옆 벽까지
     simulate: bool = True        # [제안] mode 변화·odom 적분
@@ -185,8 +186,8 @@ class FakeRobot:
             await asyncio.sleep(period)
 
     # ---- 발행 메시지 ----
-    def _ray(self, angle: float) -> Optional[float]:
-        """가상 복도(양옆 벽 y=±half_width, 앞 벽 x=front_wall)까지의 거리."""
+    def _ray(self, angle: float) -> float:
+        """가상 복도(양옆 벽 y=±half_width, 앞 벽 x=front_wall)까지의 거리. 측정 안 됨은 실제 라이다처럼 0."""
         a = self.yaw + angle
         dx, dy = math.cos(a), math.sin(a)
         hits = []
@@ -197,9 +198,9 @@ class FakeRobot:
         elif dy < -1e-9:
             hits.append((-self.cfg.half_width_m - self.y) / dy)
         d = min((h for h in hits if h > 0), default=None)
-        if d is None or d > self.cfg.range_max:
-            return None  # [미정] 반사 없음. 실제 rosbridge 의 inf 표현은 실측 필요
-        return round(max(d, self.cfg.range_min), 3)
+        if d is None or not max(self.cfg.blind_m, self.cfg.range_min) <= d <= self.cfg.range_max:
+            return 0.0
+        return round(d, 3)
 
     def scan_paused(self) -> bool:
         """라이다 끊김 중인가. 주기의 마지막 구간에서 끊긴다(시작 직후에는 정상)."""
@@ -216,11 +217,11 @@ class FakeRobot:
             return msg
         n = self.cfg.scan_points
         inc = 2 * math.pi / n
-        angle_min = -math.pi  # [미정] ydlidar 설정 실측 필요. 각도 0 이 로봇 앞, 반시계가 +
+        angle_min = -math.pi  # 12/23 로봇 녹화와 같음. 각도 0 이 로봇 앞, 반시계가 +
         return {
             "header": {"stamp": _stamp(time.time()), "frame_id": "base_scan"},
             "angle_min": angle_min,
-            "angle_max": angle_min + inc * (n - 1),
+            "angle_max": math.pi,
             "angle_increment": inc,
             "time_increment": 0.0,
             "scan_time": 1.0 / self.cfg.scan_rate_hz,

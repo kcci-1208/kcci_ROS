@@ -10,6 +10,7 @@ import io
 import json
 import math
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -122,6 +123,30 @@ class MockRobotTest(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(at(0.0), self.cfg.front_wall_m, places=2)
         self.assertAlmostEqual(at(math.pi / 2), self.cfg.half_width_m, places=2)
         self.assertAlmostEqual(at(-math.pi / 2), self.cfg.half_width_m, places=2)
+
+    async def test_unmeasured_is_zero_like_real_lidar(self):
+        self.robot.x = self.cfg.front_wall_m - 0.10     # 0.12 m보다 가까움
+        self.assertEqual(self.robot._ray(0.0), 0.0)
+        self.robot.x = self.cfg.front_wall_m - 0.20
+        self.assertEqual(self.robot._ray(0.0), 0.2)
+        self.robot.x = self.cfg.front_wall_m - self.cfg.range_max - 1     # 너무 멂
+        self.assertEqual(self.robot._ray(0.0), 0.0)
+        self.assertEqual(self.robot._ray(math.pi), 0.0)     # 뒤쪽은 벽이 없음
+
+    async def test_replay_sends_recorded_values_in_order_and_repeats(self):
+        with tempfile.TemporaryDirectory() as d:
+            files = {}
+            for name, msgs in (("scan", [{"header": {"stamp": {"sec": 1, "nanosec": 0}}, "ranges": [0.0, 1.5, i]}
+                                         for i in (1, 2)]),
+                               ("odom", [{"twist": {"twist": {"linear": {"x": i}}}} for i in (0.1, 0.2)])):
+                files[name] = Path(d) / f"{name}.jsonl"
+                files[name].write_text("".join(json.dumps(m) + "\n" for m in msgs), encoding="utf-8")
+            robot = mr.FakeRobot(mr.Config(scan_file=files["scan"], odom_file=files["odom"]), self.rec)
+        scans = [robot.build(mr.SCAN_TOPIC) for _ in range(3)]
+        self.assertEqual([s["ranges"] for s in scans], [[0.0, 1.5, 1], [0.0, 1.5, 2], [0.0, 1.5, 1]])
+        self.assertAlmostEqual(scans[0]["header"]["stamp"]["sec"], time.time(), delta=5)
+        odoms = [robot.build(mr.ODOM_TOPIC)["twist"]["twist"]["linear"]["x"] for _ in range(3)]
+        self.assertEqual(odoms, [0.1, 0.2, 0.1])
 
     async def test_cmd_vel_auto_is_recorded_and_limited(self):
         await self.send(op="advertise", topic=mr.CMD_TOPIC, type="geometry_msgs/Twist")

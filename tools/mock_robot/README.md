@@ -34,7 +34,7 @@ Windows에서 `pip install -r requirements.txt`가 `cp949` 오류로 실패하�
 python -m unittest discover -s tools/mock_robot -v
 ```
 
-구독 3종의 주기, 스캔 끊김 흉내, 가상 복도 스캔, `/cmd_vel_auto` 기록·속도 제한, `/estop` 응답, 잘못된 토픽·서비스 오류, (시뮬레이션) mode 변화·비상정지 중 명령 무시·odom 이동을 확인합니다. 시뮬레이션을 끈 경우(`--no-sim`)도 함께 시험합니다.
+구독 3종의 주기, 스캔 끊김 흉내, 가상 복도 스캔, 측정 안 됨(`0`) 표시, 녹화 재생, `/cmd_vel_auto` 기록·속도 제한, `/estop` 응답, 잘못된 토픽·서비스 오류, (시뮬레이션) mode 변화·비상정지 중 명령 무시·odom 이동을 확인합니다. 시뮬레이션을 끈 경우(`--no-sim`)도 함께 시험합니다.
 
 ## [제안] 시뮬레이션 (기본 켜짐)
 
@@ -55,14 +55,24 @@ python -m unittest discover -s tools/mock_robot -v
 | `--cmd-timeout` | 0.5 s | 원본 (`stella_safety` `timeout_s`) |
 | `--max-linear` | 0.2 m/s | [미정] 제안값 |
 | `--max-angular` | 1.5 rad/s | 원본 |
-| `--scan-points` | 360 | [미정] 줄여 보낼지 결정 필요 |
-| `--range-min` / `--range-max` | 0.12 / 8.0 m | [미정] 라이다 실측 전 |
+| `--scan-points` | 719 | 12/23 로봇 녹화 실측 |
+| `--range-min` / `--range-max` | 0.01 / 16.0 m | 12/23 로봇 녹화의 메시지 값. 0.12 m보다 가까우면 측정 안 됨(`0`)으로 보냄 |
 | `--front-wall` / `--half-width` | 2.0 / 0.8 m | [제안] 가상 복도 |
 | `--scan-file` / `--odom-file` | 없음 | 녹화한 메시지(JSON Lines, 한 줄에 rosbridge `msg` 하나)를 반복 재생 |
 
 ## 아직 실제와 다를 수 있는 것 [미정]
 
-- `/scan`의 `angle_min`은 −π(각도 0이 로봇 앞, 반시계가 +)로 두었습니다. 실제 ydlidar 설정은 실측해야 합니다.
-- 반사가 없는 방향은 `null`로 보냅니다. 실제 rosbridge가 `inf`를 어떻게 보내는지는 실측해야 합니다.
+- 가상 복도는 모든 방향이 깨끗하게 측정됩니다. 12/23 로봇 녹화에서는 전체 점의 약 59%가 측정 안 됨(`0`)이었습니다. 실제와 비슷하게 보려면 녹화를 재생합니다.
 - `advertise` 없이 `publish`하면 경고만 기록하고 받아들입니다. 실제 rosbridge 동작은 실측해야 합니다.
-- 완료 기준의 "녹화한 `/scan`·`/odom`"은 로봇에서 녹화한 뒤 `--scan-file`·`--odom-file`로 넣습니다. 지금은 가상 데이터입니다.
+
+## 녹화 재생
+
+```
+python tools/mock_robot/mock_robot.py --scan-file <저장소 밖 경로>/scan.jsonl --odom-file <저장소 밖 경로>/odom.jsonl
+```
+
+- 값은 녹화 그대로 보내고 시각(`header.stamp`)만 지금으로 바꿉니다. 끝나면 처음부터 되풀이합니다.
+- 스캔은 `--scan-rate`로 일정하게 나갑니다. 녹화 때의 끊김은 재현하지 않으므로 `--scan-gap`을 씁니다.
+- 가짜 로봇이 명령을 받아도 녹화 값은 그에 맞게 변하지 않습니다. 장애물 앞 정지는 가상 복도로 시험합니다.
+- 여러 곳에서 동시에 구독하면 녹화를 나눠 받습니다. 한 곳에서만 접속합니다.
+- 12/29에 12/23 로봇 녹화(231초, 스캔 1,787개)로 서버와 판단까지 확인했습니다.

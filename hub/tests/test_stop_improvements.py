@@ -178,8 +178,117 @@ class StopImprovementTest(unittest.TestCase):
         self.assertEqual((out_a.state, out_a.w), ("STOP", 0.0))
         self.assertEqual((out_b.state, out_b.w), ("STOP", 0.0))
 
+    def test_pending_obstacle_stop_reset_on_off_disconnect_and_blocks_auto_resume(self):
+        # 1) allow_test_turn=True 가동 중 tick 전 장애물 스캔으로 생긴 _pending_obstacle_stop은
+        #    OFF/sync-off/disconnect 시 초기화됨
+        s = Sim(JudgeConfig(allow_test_turn=True))
+        s.enable()
+        self.assertEqual(s.run(make_scan()).state, "FORWARD")
+        s.now += 0.04
+        s.j.on_sensor({"t": s.now, "scan": make_scan(front=0.30), "robot_ok": True, "safety": "ok"}, s.now)
+        self.assertTrue(s.j._pending_obstacle_stop)
+        s.j.on_enable(False, s.now)
+        self.assertFalse(s.j._pending_obstacle_stop)
+        # Codex 검토 회귀: 장애물 직후 tick 전 OFF -> 1프레임 정상 -> ON으로 재시작 잠금을 우회할 수 없어야 함
+        self.assertTrue(s.j._restart_required)
+        s.now += 0.1
+        s.j.on_sensor({"t": s.now, "scan": make_scan(), "robot_ok": True, "safety": "ok"}, s.now)
+        s.j.on_enable(True, s.now)
+        self.assertEqual(s.j.last_refusal, "front_not_clear")
+        self.assertFalse(s.j.enabled)
+
+        s.j._pending_obstacle_stop = True
+        s.j.on_enable(False, s.now, sync=True)
+        self.assertFalse(s.j._pending_obstacle_stop)
+
+        s.j._pending_obstacle_stop = True
+        s.j.on_disconnect(s.now)
+        self.assertFalse(s.j._pending_obstacle_stop)
+
+        # 2) 두 tick 사이에 장애물(0.30m) + 바깥 미관측 스캔이 연속 들어와도 자동 재개 분기로 빠지면 안 됨
+        s2 = Sim(JudgeConfig(allow_test_turn=True, allow_outer_auto_resume=True))
+        s2.enable()
+        self.assertEqual(s2.run(make_scan()).state, "FORWARD")
+        s2.now += 0.04
+        s2.j.on_sensor({"t": s2.now, "scan": make_scan(front=0.30), "robot_ok": True, "safety": "ok"}, s2.now)
+        self.assertTrue(s2.j._pending_obstacle_stop)
+        s2.now += 0.04
+        outer_left_none = mask_angles(make_scan(), 7.5, 22.0, None)
+        s2.j.on_sensor({"t": s2.now, "scan": outer_left_none, "robot_ok": True, "safety": "ok"}, s2.now)
+        out = s2.j.tick(s2.now)
+        self.assertEqual((out.state, out.reason), ("STOP", "obstacle_front"))
+        self.assertTrue(s2.j._restart_required)
+        self.assertFalse(s2.j._outer_pause)
+
+    def test_scan_diag_matches_outer_threshold_and_reports_scan_dead(self):
+        # 바깥 기준 0.05일 때 right=약 15%(통과), center=약 20%(실패) -> center 실패로 진단해야 함
+        cfg = JudgeConfig(outer_min_valid_ratio=0.05)
+        base = make_scan()
+        s = mask_angles(base, -21.8, -10.0, None)   # right 대부분 비우고 일부만 남김 (>0.05)
+        s = mask_angles(s, -7.2, 4.5, None)         # center 80% 가량 비움 (<0.30)
+        d = scan_diag(s, cfg)
+        self.assertEqual(d["diag_cause"], "low_valid:stop_center")
+        self.assertAlmostEqual(d["stop"]["outer_thr"], 0.05)
+
+        # scan_alive=False이면 unobserved 대신 scan_dead를 보고
+        sparse = mask_angles(base, -180.0, 180.0, None)
+        sparse = mask_angles(sparse, -3.0, 3.0, 2.0)
+        d2 = scan_diag(sparse, cfg)
+        self.assertFalse(d2["scan_alive"])
+        self.assertIn("scan_dead", d2["diag_cause"])
+
+    def test_refusal_detail_distinguishes_near_hold_vs_clear_not_confirmed(self):
+        # 1) near_hold에 의한 거절
+        cfg = JudgeConfig(outer_min_valid_ratio=0.0)
+        s = Sim(cfg)
+        s.enable()
+        self.assertEqual(s.run(make_scan()).state, "FORWARD")
+        s.run(mask_angles(make_scan(), 8.0, 20.0, 0.30))
+        blind_left = mask_angles(make_scan(), 8.0, 22.0, None)
+        s.run(blind_left, seconds=0.3)
+        s.enable(False)
+        s.enable(True)
+        self.assertEqual(s.j.last_refusal, "front_not_clear")
+        detail_nh = s.j.refusal_detail(s.now)
+        self.assertEqual(detail_nh["source"], "near_hold")
+        self.assertTrue(any(detail_nh["near_hold_rcl"]))
+
+        # 2) clear_confirm 미충족에 의한 거절
+        s2 = Sim(JudgeConfig())
+        s2.enable()
+        self.assertEqual(s2.run(make_scan()).state, "FORWARD")
+        s2.run(make_scan(front=0.40))
+        s2.enable(False)
+        # 깨끗한 스캔 1프레임만 넣으면 clear_frames=1 (<3)
+        s2.now += 0.1
+        s2.j.on_sensor({"t": s2.now, "scan": make_scan(), "robot_ok": True, "safety": "ok"}, s2.now)
+        s2.enable(True)
+        self.assertEqual(s2.j.last_refusal, "front_not_clear")
+        detail_cc = s2.j.refusal_detail(s2.now)
+        self.assertEqual(detail_cc["source"], "clear_not_confirmed")
+        self.assertFalse(any(detail_cc["near_hold_rcl"]))
+
 
 class VisionAndWorkerTest(unittest.TestCase):
+    def test_corrupted_binary_frame_preserves_inflight_and_retry_timer(self):
+        class FakeWS:
+            async def send(self, payload):
+                pass
+
+        class DummyDetector:
+            def detect_jpeg(self, jpeg: bytes):
+                return False, 0.0
+
+        j = Judge(JudgeConfig())
+        sess = Session(FakeWS(), j, detector=DummyDetector())
+        sess.frame_req = True
+        sess._frame_req_inflight = True
+        sess._frame_req_sent_mono = 123.45
+        # 손상된 바이너리 프레임 수신 -> inflight 유지 및 sent_mono 미갱신
+        sess.on_message(b"bad")
+        self.assertTrue(sess._frame_req_inflight)
+        self.assertEqual(sess._frame_req_sent_mono, 123.45)
+        sess.close()
     def test_pack_and_unpack_frame(self):
         raw = pack_frame(42, 1700000000.25, b"\xff\xd8\xff\xd9")
         dec = unpack_frame(raw)

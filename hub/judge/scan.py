@@ -202,15 +202,23 @@ def _coverage_detail(scan: dict, look: float, cfg: JudgeConfig, tag: str) -> dic
         return {**base, "ratios": [0.0, 0.0, 0.0], "good": good,
                 "expected": 0.0, "min_ratio": 0.0, "cause": "truncated"}
     expected = max(1.0, (2 * look / 3) / step)
-    ratios = [round(min(1.0, g / expected), 4) for g in good]
-    min_ratio = min(ratios)
-    if min_ratio < cfg.min_valid_ratio:
-        side = ("right", "center", "left")[ratios.index(min_ratio)]
+    raw_ratios = [min(1.0, g / expected) for g in good]
+    ratios = [round(rt, 4) for rt in raw_ratios]
+    outer_thr = min(cfg.min_valid_ratio, max(0.0, cfg.outer_min_valid_ratio))
+    thresholds = (outer_thr, cfg.min_valid_ratio, outer_thr)
+    # 실제 판단과 동일한 구역별 기준(중앙 min_valid_ratio, 좌·우 outer_thr)으로 미달 원인 판정
+    failed = [(raw_ratios[idx] - thresholds[idx], idx) for idx in range(3) if raw_ratios[idx] < thresholds[idx]]
+    if failed:
+        # 중앙 미달을 우선 보고하고, 좌·우만 미달이면 기준 대비 부족 폭이 큰 쪽을 보고한다.
+        center_fail = [f for f in failed if f[1] == 1]
+        worst_idx = 1 if center_fail else min(failed)[1]
+        side = ("right", "center", "left")[worst_idx]
         cause = f"low_valid:{tag}_{side}"
     else:
         cause = "ok"
     return {**base, "ratios": ratios, "good": good,
-            "expected": round(expected, 2), "min_ratio": min_ratio, "cause": cause}
+            "expected": round(expected, 2), "min_ratio": min(ratios),
+            "outer_thr": round(outer_thr, 4), "cause": cause}
 
 
 def scan_diag(scan: dict, cfg: JudgeConfig) -> dict:
@@ -233,7 +241,9 @@ def scan_diag(scan: dict, cfg: JudgeConfig) -> dict:
             causes.append(stop_d["cause"])
         elif clear_d["cause"] != "ok":
             causes.append(clear_d["cause"])
-        else:
+        if not front.scan_alive:
+            causes.append("scan_dead")
+        elif stop_d["cause"] == "ok" and clear_d["cause"] == "ok":
             causes.append("unobserved")
     cause = "+".join(causes) if causes else "ok"
 

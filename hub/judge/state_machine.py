@@ -43,6 +43,7 @@ class Judge:
         self._estop = False
         self._sensor_rx: float | None = None
         self._message_t: float | None = None
+        self._last_scan_seq: int | None = None
         self._person: bool | None = None
         self._person_t: float | None = None      # 마지막 판정 프레임의 촬영 시각 (보낸 쪽 시계, 순서 비교용)
         self._person_seen: float | None = None   # 그 촬영 시각을 이쪽 시계로 옮긴 값 (만료 계산용)
@@ -150,8 +151,8 @@ class Judge:
         else:
             source = self.last_refusal or "none"
         clear_elapsed = (
-            round(self._sensor_rx - self._clear_since, 4)
-            if self._clear_since is not None and self._sensor_rx is not None
+            round(self._last_clear_rx - self._clear_since, 4)
+            if self._clear_since is not None and self._last_clear_rx is not None
             else 0.0
         )
         return {
@@ -199,6 +200,29 @@ class Judge:
         if not _valid_scan(scan):
             self.last_sensor_drop_reason = "invalid_scan"
             return False
+        scan_seq = msg.get("scan_seq")
+        if scan_seq is not None and (type(scan_seq) is not int or scan_seq < 0):
+            self.last_sensor_drop_reason = "invalid_scan_seq"
+            return False
+        scan_t = msg.get("scan_t")
+        scan_age = 0.0
+        if scan_t is not None:
+            if not _finite(scan_t):
+                self.last_sensor_drop_reason = "invalid_scan_t"
+                return False
+            scan_age = wall - scan_t
+            if scan_age < -self.cfg.clock_skew or scan_age > self.cfg.sensor_max_age:
+                self.dropped_stale += 1
+                self.last_sensor_drop_reason = "scan_clock_ahead" if scan_age < -self.cfg.clock_skew else "scan_too_old"
+                # 스캔이 오래됐더라도 메시지의 estop/robot_ok=False는 즉시 정지에 반영한다.
+                estop = msg.get("safety") == "estop"
+                if not robot_ok or estop:
+                    self._robot_ok = robot_ok
+                    self._estop = estop
+                    was_running = self.enabled
+                    self.enabled = False
+                    self._hold(IDLE, "disabled" if estop else "robot_lost", now, latch=was_running)
+                return False
         self.last_sensor_drop_reason = None
 
         if not self._sensor_fresh(now):
@@ -210,10 +234,19 @@ class Judge:
             elif self.enabled and not waiting and self._sensor_rx is not None:
                 self._hold(STOP, "link_lost", now)
 
+        is_new_scan = True
+        if scan_seq is not None:
+            if self._last_scan_seq is not None:
+                if scan_seq == self._last_scan_seq:
+                    is_new_scan = False
+                elif scan_seq < self._last_scan_seq:
+                    self._reset_clear()                  # 스캔 번호 역행/재시작: 재출발 확인 초기화
+            self._last_scan_seq = scan_seq
+
         self._scan = scan
         self._sectors = read_sectors(scan, self.cfg)
         front = self._sectors[0]
-        self._update_near_hold(front)
+        self._update_near_hold(front, allow_release=is_new_scan)
         if front.min_m is not None and front.min_m <= self.cfg.frame_req_dist:
             if self._obstacle_since_mono is None:
                 self._obstacle_since_mono = now
@@ -221,7 +254,10 @@ class Judge:
             self._obstacle_since_mono = None
         self._robot_ok = robot_ok
         self._estop = msg.get("safety") == "estop"
-        self._sensor_rx = now
+        # 같은 scan_seq 중복 재전송은 신선도를 연장하지 않는다(라이다 정지 시 타임아웃 보장).
+        # scan_t가 있으면 실제 취득 지연을 반영해 tick()의 sensor_timeout 만료를 엄격하게 계산한다.
+        if is_new_scan:
+            self._sensor_rx = now - max(0.0, scan_age) if scan_t is not None else now
         self._message_t = t
         if robot_ok and not self._estop:
             self._start_wait_until = None
@@ -237,19 +273,23 @@ class Judge:
                 elif self.state in (IDLE, FORWARD):
                     self._pending_obstacle_stop = True
             if not any(self._near_hold) and front.clear_beyond(self.cfg.clear_dist, mode="clear"):
-                if (self._clear_since is None
-                        or (self._last_clear_rx is not None
-                            and now - self._last_clear_rx > self.cfg.clear_confirm_max_gap)):
-                    self._clear_since = now
-                    self._clear_frames = 1
-                else:
-                    self._clear_frames += 1
-                self._last_clear_rx = now
+                if is_new_scan:
+                    if (self._clear_since is None
+                            or (self._last_clear_rx is not None
+                                and now - self._last_clear_rx > self.cfg.clear_confirm_max_gap)):
+                        self._clear_since = now
+                        self._clear_frames = 1
+                    else:
+                        self._clear_frames += 1
+                    self._last_clear_rx = now
+                elif (self._last_clear_rx is not None
+                      and now - self._last_clear_rx > self.cfg.clear_confirm_max_gap):
+                    self._reset_clear()
             else:
                 self._reset_clear()
         return True
 
-    def _update_near_hold(self, front: SectorReading) -> None:
+    def _update_near_hold(self, front: SectorReading, *, allow_release: bool = True) -> None:
         """정면 우·중·좌 하위 구역별 근접 뒤 미관측(None) 사각 차단을 갱신한다."""
         near_d = max(self.cfg.near_hold_dist, self.cfg.stop_dist)
         for i in range(3):
@@ -257,7 +297,7 @@ class Judge:
             sub_min = front.stop_sub_mins[i]
             if sub_min is not None and sub_min <= near_d:
                 self._near_seen[i] = True
-            elif ratio >= self.cfg.min_valid_ratio and (sub_min is None or sub_min >= self.cfg.stop_dist):
+            elif allow_release and ratio >= self.cfg.min_valid_ratio and (sub_min is None or sub_min >= self.cfg.stop_dist):
                 self._near_seen[i] = False
                 self._near_hold[i] = False
             elif self._near_seen[i] and ratio < self.cfg.min_valid_ratio:
@@ -275,6 +315,7 @@ class Judge:
         가동 중 장애로 잠가 둔다(운영자가 끄고 다시 켜야 하며, 그때 전방 연속 확인을 요구한다).
         """
         self._start_wait_until = None
+        self._last_scan_seq = None
         self._reset_clear()
         self._outer_pause = False
         self._pending_obstacle_stop = False
@@ -428,12 +469,11 @@ class Judge:
         return self._sensor_rx is not None and 0 <= now - self._sensor_rx < self.cfg.sensor_timeout
 
     def _clear_confirmed(self) -> bool:
-        # B의 메시지 송신 시각·연속 수신 수·간격으로 확인한다. 파이1이 새 메시지에
-        # 같은 라이다 취득값을 실어 보내는 경우는 현 규약(취득 ID 없음)으로 구별할 수 없다.
+        # 고유 스캔 연속 수신 수·경과 시간으로 확인한다. scan_seq가 있으면 중복 스캔은 제외된다.
         return (self._clear_since is not None
-                and self._sensor_rx is not None
-                and self._sensor_rx > self._clear_since
-                and self._sensor_rx - self._clear_since >= self.cfg.clear_confirm
+                and self._last_clear_rx is not None
+                and self._last_clear_rx > self._clear_since
+                and self._last_clear_rx - self._clear_since >= self.cfg.clear_confirm
                 and self._clear_frames >= self.cfg.clear_confirm_frames)
 
     def _current_person(self, now: float) -> bool | None:

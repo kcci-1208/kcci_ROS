@@ -148,13 +148,15 @@ class Session:
 
     def __init__(self, ws, judge: Judge, trace: TraceLogger | None = None,
                  scan_trace: TraceLogger | None = None, detector=None,
-                 frame_req_retry_s: float = 0.5):
+                 frame_req_retry_s: float = 0.5, send_timeout_s: float = 1.0):
         self.ws = ws
         self.judge = judge
         self.trace = trace
         self.scan_trace = scan_trace
         self.detector = detector
         self.frame_req_retry_s = float(frame_req_retry_s)
+        self.send_timeout_s = float(send_timeout_s)
+        self._wake = asyncio.Event()
         self.seq = 0
         self.rx_seq = None
         self.seq_gaps = 0
@@ -176,6 +178,7 @@ class Session:
 
     def close(self) -> None:
         self._closed = True
+        self._wake.set()
         self._pending_frame = None
         if self._infer_task is not None and not self._infer_task.done():
             self._infer_task.cancel()
@@ -187,7 +190,8 @@ class Session:
     async def send(self, body: dict) -> tuple[int, float]:
         self.seq += 1
         tx_wall = time.time()
-        await self.ws.send(json.dumps({**body, "seq": self.seq, "t": tx_wall}))
+        payload = json.dumps({**body, "seq": self.seq, "t": tx_wall})
+        await asyncio.wait_for(self.ws.send(payload), timeout=self.send_timeout_s)
         return self.seq, tx_wall
 
     def _schedule_frame(self, frame: DecodedFrame) -> None:
@@ -217,6 +221,7 @@ class Session:
             expired = age > self.judge.cfg.person_max_age
             if not expired:
                 self.judge.on_person(person, frame.capture_t, now, wall_now=wall_now)
+                self._wake.set()
             self._trace({
                 "event": "person_infer",
                 "frame_id": frame.frame_id,
@@ -235,6 +240,9 @@ class Session:
                     self._frame_req_inflight = True
                     self._frame_req_sent_mono = time.monotonic()
                 except Exception:
+                    # 송신 실패·타임아웃 시에도 inflight를 유지해 tick_loop 재요청이 멈추지 않게 한다.
+                    self._frame_req_inflight = True
+                    self._frame_req_sent_mono = time.monotonic()
                     return
 
     def on_message(self, raw) -> None:
@@ -282,6 +290,7 @@ class Session:
                 log.info("seq 건너뜀 %d -> %d", self.rx_seq, seq)
         self.rx_seq = seq
         if kind == "sensor":
+            prev_pair = (self.judge.state, self.judge.reason)
             accepted = self.judge.on_sensor(msg, now, wall_now=wall_now)
             sensor_t = msg.get("t")
             diag = None
@@ -295,13 +304,21 @@ class Session:
                     log.warning("scan_diag 예외 무시: %s", e.__class__.__name__)
                     diag = {"observed": None, "diag_cause": f"diag_error:{e.__class__.__name__}"}
                 self.last_diag = diag
+                self._wake.set()
             else:
+                if (self.judge.state, self.judge.reason) != prev_pair:
+                    self._wake.set()
                 log.debug("sensor 버림 (%s, 누적 %d)",
                           self.judge.last_sensor_drop_reason, self.judge.dropped_stale)
+            scan_seq = msg.get("scan_seq")
+            scan_t = msg.get("scan_t")
             self._trace({
                 "event": "sensor_rx",
                 "seq": seq,
                 "sensor_t": sensor_t,
+                "scan_seq": scan_seq if type(scan_seq) is int else None,
+                "scan_t": scan_t if type(scan_t) in (int, float) else None,
+                "scan_age_s": round(wall_now - scan_t, 6) if type(scan_t) in (int, float) else None,
                 "rx_wall_t": wall_now,
                 "rx_mono_t": now,
                 "age_s": round(wall_now - sensor_t, 6) if isinstance(sensor_t, (int, float)) else None,
@@ -327,6 +344,7 @@ class Session:
                 sync = not self.synced           # 접속 직후 첫 enable은 동기화(운영자 조작 아님)
                 self.synced = True
                 self.judge.on_enable(on, now, sync=sync)
+                self._wake.set()
                 log.info("enable %s%s", on, " (접속 동기화)" if sync else "")
                 refused = self.judge.last_refusal if self.judge.refused_starts != before else None
                 refusal_detail = self.judge.refusal_detail(now) if refused else None
@@ -354,8 +372,9 @@ class Session:
             log.debug("처리하지 않는 메시지 %s", kind)
 
     async def tick_loop(self, period: float) -> None:
-        nxt = time.monotonic()
-        while True:
+        while not self._closed:
+            # 송신 await 중 들어온 새 이벤트가 유실되지 않도록 판단·송신 전에 clear한다.
+            self._wake.clear()
             tick_mono = time.monotonic()
             # await 중 새 sensor가 들어와도 판단에 쓴 입력 스냅샷이 어긋나지 않도록 먼저 복사한다.
             snap_seq = self.last_sensor_seq
@@ -402,11 +421,13 @@ class Session:
                   and tick_mono - self._frame_req_sent_mono >= self.frame_req_retry_s):
                 await self.send({"type": "frame_req", "on": True})
                 self._frame_req_sent_mono = tick_mono
-            nxt += period
-            after = time.monotonic()
-            if nxt < after - period:
-                nxt = after
-            await asyncio.sleep(max(0.0, nxt - after))
+            due = tick_mono + period
+            wait_s = max(0.0, due - time.monotonic())
+            if not self._closed:
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=wait_s)
+                except asyncio.TimeoutError:
+                    pass
 
 
 async def handshake(ws, timeout: float = 2.0, version: str = VERSION) -> str:
@@ -480,7 +501,7 @@ async def run(url: str, cfg: JudgeConfig, retry: float = 1.0, once: bool = False
             try:
                 why = await run_once(url, judge, trace=trace, scan_trace=scan_trace,
                                      version=version, detector=detector)
-            except (OSError, websockets.ConnectionClosed, websockets.InvalidHandshake) as e:
+            except (OSError, asyncio.TimeoutError, websockets.ConnectionClosed, websockets.InvalidHandshake) as e:
                 why = f"error: {e.__class__.__name__}"
             log.info("연결 끝 (%s)", why)
             if once or why == "version":

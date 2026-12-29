@@ -371,7 +371,7 @@ def format_report(
     )
     cp = judge["cmd_period_ms"]
     lines.append(
-        f"- cmd 송신 주기(목표 100 ms): N={cp['n']} | P50 {cp['p50']} ms | P95 {cp['p95']} ms | Max {cp['max']} ms"
+        f"- cmd 송신 간격(상한 100 ms): N={cp['n']} | P50 {cp['p50']} ms | P95 {cp['p95']} ms | Max {cp['max']} ms"
     )
     wt = judge["wait_to_tick_ms"]
     js = judge["judge_send_ms"]

@@ -50,11 +50,17 @@ def analyze_judge_jsonl(path: str) -> dict[str, Any]:
     drop_reasons = Counter()
     state_reasons = Counter()
     ages_s: list[float] = []
-    acc_mono: list[float] = []
-    tick_mono: list[float] = []
+    acc_gaps: list[float] = []
+    tick_gaps: list[float] = []
+    prev_acc_mono: float | None = None
+    prev_tick_mono: float | None = None
     wait_to_tick_s: list[float] = []
     judge_send_s: list[float] = []
     seq_gaps = 0
+    open_seq_gaps = 0
+    seq_gaps_incomplete = False
+    session_open = False
+    session_had_data = False
     prev_seq: int | None = None
     accepted = 0
     robot_ok_true = 0
@@ -79,15 +85,50 @@ def analyze_judge_jsonl(path: str) -> dict[str, Any]:
                 continue
             ev = r.get("event")
             events[ev] += 1
-            if ev == "lifecycle" and r.get("state") == "disconnected":
-                reconnects += 1
-                prev_seq = None
-            elif ev == "sensor_rx":
+            if ev == "lifecycle":
+                lstate = r.get("state")
+                if lstate == "connected":
+                    if session_open or session_had_data:
+                        seq_gaps += open_seq_gaps
+                        seq_gaps_incomplete = True
+                    session_open = True
+                    session_had_data = False
+                    open_seq_gaps = 0
+                    prev_seq = None
+                    prev_acc_mono = None
+                    prev_tick_mono = None
+                    prev_state = None
+                elif lstate == "disconnected":
+                    reconnects += 1
+                    dis_gaps = r.get("seq_gaps")
+                    if isinstance(dis_gaps, int) and dis_gaps >= 0:
+                        seq_gaps += dis_gaps
+                    else:
+                        seq_gaps += open_seq_gaps
+                        seq_gaps_incomplete = True
+                    session_open = False
+                    session_had_data = False
+                    open_seq_gaps = 0
+                    prev_seq = None
+                    prev_acc_mono = None
+                    prev_tick_mono = None
+                    prev_state = None
+            elif ev == "enable_rx":
+                session_had_data = True
                 seq = r.get("seq")
                 if isinstance(seq, int):
                     if prev_seq is not None and seq > prev_seq + 1:
-                        seq_gaps += seq - prev_seq - 1
-                    prev_seq = seq
+                        open_seq_gaps += seq - prev_seq - 1
+                    if prev_seq is None or seq > prev_seq:
+                        prev_seq = seq
+            elif ev == "sensor_rx":
+                session_had_data = True
+                seq = r.get("seq")
+                if isinstance(seq, int):
+                    if prev_seq is not None and seq > prev_seq + 1:
+                        open_seq_gaps += seq - prev_seq - 1
+                    if prev_seq is None or seq > prev_seq:
+                        prev_seq = seq
                 if r.get("robot_ok") is True:
                     robot_ok_true += 1
                 age = r.get("age_s")
@@ -97,7 +138,10 @@ def analyze_judge_jsonl(path: str) -> dict[str, Any]:
                     accepted += 1
                     rm = r.get("rx_mono_t")
                     if isinstance(rm, (int, float)) and math.isfinite(rm):
-                        acc_mono.append(float(rm))
+                        rm_f = float(rm)
+                        if prev_acc_mono is not None and rm_f >= prev_acc_mono:
+                            acc_gaps.append(rm_f - prev_acc_mono)
+                        prev_acc_mono = rm_f
                     d = r.get("scan_diag") or {}
                     if d.get("outer_relaxed_used") is True:
                         outer_relaxed_cnt += 1
@@ -111,13 +155,16 @@ def analyze_judge_jsonl(path: str) -> dict[str, Any]:
                 state_reasons[(st, rsn)] += 1
                 tm = r.get("tx_mono_t")
                 if isinstance(tm, (int, float)) and math.isfinite(tm):
-                    tick_mono.append(float(tm))
+                    tm_f = float(tm)
+                    if prev_tick_mono is not None and tm_f >= prev_tick_mono:
+                        tick_gaps.append(tm_f - prev_tick_mono)
+                    prev_tick_mono = tm_f
                     lrx = r.get("last_sensor_rx_mono_t")
-                    if isinstance(lrx, (int, float)) and math.isfinite(lrx) and tm >= lrx:
-                        wait_to_tick_s.append(float(tm - lrx))
+                    if isinstance(lrx, (int, float)) and math.isfinite(lrx) and tm_f >= lrx:
+                        wait_to_tick_s.append(float(tm_f - lrx))
                     cs = r.get("cmd_sent_mono_t")
-                    if isinstance(cs, (int, float)) and math.isfinite(cs) and cs >= tm:
-                        judge_send_s.append(float(cs - tm))
+                    if isinstance(cs, (int, float)) and math.isfinite(cs) and cs >= tm_f:
+                        judge_send_s.append(float(cs - tm_f))
                 if prev_state == "FORWARD" and st == "STOP":
                     stop_transitions.append({
                         "tx_wall_t": r.get("tx_wall_t"),
@@ -126,8 +173,10 @@ def analyze_judge_jsonl(path: str) -> dict[str, Any]:
                     })
                 prev_state = st
 
-    acc_gaps = [acc_mono[i] - acc_mono[i - 1] for i in range(1, len(acc_mono)) if acc_mono[i] >= acc_mono[i - 1]]
-    tick_gaps = [tick_mono[i] - tick_mono[i - 1] for i in range(1, len(tick_mono)) if tick_mono[i] >= tick_mono[i - 1]]
+    if session_open or session_had_data:
+        seq_gaps += open_seq_gaps
+        seq_gaps_incomplete = True
+
     sensor_total = events["sensor_rx"]
     too_old = drop_reasons["too_old"]
 
@@ -140,6 +189,7 @@ def analyze_judge_jsonl(path: str) -> dict[str, Any]:
         "drop_reasons": dict(drop_reasons),
         "too_old_ratio_pct": round(100.0 * too_old / sensor_total, 2) if sensor_total else 0.0,
         "seq_gaps": seq_gaps,
+        "seq_gaps_incomplete": seq_gaps_incomplete,
         "reconnects": reconnects,
         "age_ms": stats_ms(ages_s),
         "sensor_gap_gt_500ms": sum(g > 0.5 for g in acc_gaps),
@@ -306,10 +356,11 @@ def format_report(
 
     a = judge["age_ms"]
     p99_note = " (표본<100 주의)" if a["p99_low_n"] else ""
+    gap_note = "(미종료 추정)" if judge.get("seq_gaps_incomplete") else ""
     lines.append(
         f"- sensor_rx: 총 {judge['sensor_total']}건 (수용 {judge['accepted']}, robot_ok {judge['robot_ok_true']}, "
         f"too_old {judge['drop_reasons'].get('too_old', 0)} [{judge['too_old_ratio_pct']}%], "
-        f"seq_gaps {judge['seq_gaps']}, 재접속 {judge['reconnects']}, 파싱실패 {judge['bad_lines']})"
+        f"seq_gaps {judge['seq_gaps']}{gap_note}, 재접속 {judge['reconnects']}, 파싱실패 {judge['bad_lines']})"
     )
     lines.append(
         f"- sensor 지연(age_s): N={a['n']} | P50 {a['p50']} ms | P95 {a['p95']} ms | "

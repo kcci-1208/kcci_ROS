@@ -75,6 +75,11 @@ class Judge:
             if not on:
                 self.enabled = False
                 self._start_wait_until = None
+                self._outer_pause = False
+                if self._pending_obstacle_stop:
+                    self._restart_required = True
+                    self._restart_armed = False
+                self._pending_obstacle_stop = False
                 self._enter(IDLE, "disabled", now)
             elif not self.enabled:
                 self._refuse("sync_on_ignored")
@@ -83,6 +88,9 @@ class Judge:
             self.enabled = False
             self._start_wait_until = None
             self._outer_pause = False
+            if self._pending_obstacle_stop:
+                self._restart_required = True
+            self._pending_obstacle_stop = False
             if self._restart_required:
                 self._restart_armed = True
             else:
@@ -131,6 +139,32 @@ class Judge:
     def _refuse(self, why: str) -> None:
         self.refused_starts += 1
         self.last_refusal = why
+
+    def refusal_detail(self, now: float) -> dict:
+        """시작 거절 원인을 로컬 로그로 판별하기 위한 읽기 전용 스냅샷(규약 B 밖)."""
+        front = self._sectors[0] if self._sectors is not None else None
+        if any(self._near_hold):
+            source = "near_hold"
+        elif self._restart_required and not self._clear_confirmed():
+            source = "clear_not_confirmed"
+        else:
+            source = self.last_refusal or "none"
+        clear_elapsed = (
+            round(self._sensor_rx - self._clear_since, 4)
+            if self._clear_since is not None and self._sensor_rx is not None
+            else 0.0
+        )
+        return {
+            "source": source,
+            "near_hold_rcl": list(self._near_hold),
+            "stop_sub_ratios_rcl": [round(r, 4) for r in front.stop_sub_ratios] if front else None,
+            "stop_sub_mins_rcl": [round(m, 3) if m is not None else None for m in front.stop_sub_mins] if front else None,
+            "applied_outer_thr": round(min(self.cfg.min_valid_ratio, max(0.0, self.cfg.outer_min_valid_ratio)), 4),
+            "clear_observed": front.clear_observed if front else None,
+            "clear_frames": self._clear_frames,
+            "clear_elapsed_s": clear_elapsed,
+            "sensor_fresh": self._sensor_fresh(now),
+        }
 
     def on_sensor(self, msg: dict, now: float, wall_now: float | None = None) -> bool:
         """유효한 새 메시지만 관측 및 수신 시간에 반영한다.
@@ -243,6 +277,7 @@ class Judge:
         self._start_wait_until = None
         self._reset_clear()
         self._outer_pause = False
+        self._pending_obstacle_stop = False
         self._restart_armed = False                  # 이전 연결에서 받은 재시작 준비는 무효
         if self.enabled:
             self._hold(STOP, "link_lost", now)
@@ -307,7 +342,8 @@ class Judge:
             stop_clear = (not pending_obs) and front.clear_beyond(cfg.stop_dist, mode="stop")
             if not stop_clear:
                 is_outer_only_unobs = (
-                    self.state == FORWARD
+                    not pending_obs
+                    and self.state == FORWARD
                     and cfg.allow_outer_auto_resume
                     and front.center_observed
                     and (front.min_m is None or front.min_m >= cfg.stop_dist)
@@ -411,6 +447,7 @@ class Judge:
             self._restart_required = True
             self._restart_armed = False
         self._outer_pause = False
+        self._pending_obstacle_stop = False
         self._reset_clear()
         self._enter(state, reason, now)
 

@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import queue
+import signal
 import threading
 import time
 
@@ -35,47 +36,61 @@ class TraceLogger:
     """
 
     def __init__(self, path: str | None, *, async_flush: bool = False,
-                 flush_interval_s: float = 1.0, use_fsync: bool = True):
+                 flush_interval_s: float = 1.0, use_fsync: bool = True,
+                 max_queue: int = 2048):
         self._fp = open(path, "a", encoding="utf-8") if path else None
         self._async = bool(async_flush and self._fp is not None)
         self._flush_interval = max(0.05, float(flush_interval_s))
         self._use_fsync = bool(use_fsync)
-        self._q: queue.Queue[str | None] | None = None
+        self._dead = False
+        self.dropped_writes = 0
+        self._closing = threading.Event()
+        self._q: queue.Queue[str] | None = None
         self._thread: threading.Thread | None = None
         if self._async:
-            self._q = queue.Queue()
+            self._q = queue.Queue(maxsize=max(1, int(max_queue)))
             self._thread = threading.Thread(target=self._worker, daemon=True)
             self._thread.start()
 
+    def _fail_io(self, exc: OSError) -> None:
+        if not self._dead:
+            self._dead = True
+            log.warning("로컬 로그 쓰기 실패로 기록 중단: %s", exc)
+
     def _sync_fp(self) -> None:
-        if self._fp is None:
+        if self._fp is None or self._dead:
             return
-        self._fp.flush()
-        if self._use_fsync:
-            try:
+        try:
+            self._fp.flush()
+            if self._use_fsync:
                 os.fsync(self._fp.fileno())
-            except OSError:
-                pass
+        except OSError as e:
+            self._fail_io(e)
 
     def _worker(self) -> None:
         assert self._q is not None and self._fp is not None
         dirty = False
         last_sync = time.monotonic()
-        while True:
-            timeout = max(0.05, self._flush_interval - (time.monotonic() - last_sync))
+        while not self._dead:
+            rem = max(0.05, self._flush_interval - (time.monotonic() - last_sync))
+            timeout = 0.05 if self._closing.is_set() else min(rem, 0.2)
             try:
                 item = self._q.get(timeout=timeout)
             except queue.Empty:
-                if dirty:
+                if self._closing.is_set():
+                    if dirty:
+                        self._sync_fp()
+                    return
+                if dirty and time.monotonic() - last_sync >= self._flush_interval:
                     self._sync_fp()
                     dirty = False
                     last_sync = time.monotonic()
                 continue
-            if item is None:
-                if dirty:
-                    self._sync_fp()
+            try:
+                self._fp.write(item)
+            except OSError as e:
+                self._fail_io(e)
                 return
-            self._fp.write(item)
             dirty = True
             now = time.monotonic()
             if now - last_sync >= self._flush_interval:
@@ -83,27 +98,48 @@ class TraceLogger:
                 dirty = False
                 last_sync = now
 
-    def write(self, record: dict) -> None:
-        if self._fp is None:
+    def write(self, record: dict, *, priority: bool = False) -> None:
+        if self._fp is None or self._dead:
             return
         line = json.dumps(record, ensure_ascii=False) + "\n"
         if self._async and self._q is not None:
-            self._q.put(line)
+            try:
+                self._q.put_nowait(line)
+            except queue.Full:
+                if priority:
+                    try:
+                        self._q.get_nowait()
+                        self.dropped_writes += 1
+                    except queue.Empty:
+                        pass
+                    try:
+                        self._q.put_nowait(line)
+                    except queue.Full:
+                        self.dropped_writes += 1
+                else:
+                    self.dropped_writes += 1
         else:
-            self._fp.write(line)
-            self._fp.flush()
+            try:
+                self._fp.write(line)
+                self._fp.flush()
+            except OSError as e:
+                self._fail_io(e)
 
     def close(self) -> None:
         if self._fp is None:
             return
         if self._async and self._q is not None and self._thread is not None:
-            self._q.put(None)
+            self._closing.set()
             self._thread.join(timeout=5.0)
             self._q = None
             self._thread = None
         else:
-            self._sync_fp()
-        self._fp.close()
+            if not self._dead:
+                self._sync_fp()
+        try:
+            self._fp.close()
+        except OSError:
+            pass
         self._fp = None
 
 
@@ -216,9 +252,15 @@ class Session:
                          "capture_t": decoded.capture_t if decoded else None,
                          "rx_wall_t": wall_now, "rx_mono_t": now})
             if self.detector is not None:
-                self._frame_req_inflight = False   # 응답 수신 완료: 추론 중 중복 재요청 방지
                 if decoded is not None:
+                    self._frame_req_inflight = False   # 유효 응답 수신 완료: 추론 중 중복 재요청 방지
                     self._schedule_frame(decoded)
+                else:
+                    # 손상 프레임은 추론을 시작하지 않으므로 inflight와 sent_mono를 유지해
+                    # tick_loop의 frame_req_retry_s 재요청이 제때 동작하게 한다.
+                    self._frame_req_inflight = True
+                    if self._frame_req_sent_mono is None:
+                        self._frame_req_sent_mono = now
             return
         msg = decode_message(raw)
         if msg is None:
@@ -287,9 +329,12 @@ class Session:
                 self.judge.on_enable(on, now, sync=sync)
                 log.info("enable %s%s", on, " (접속 동기화)" if sync else "")
                 refused = self.judge.last_refusal if self.judge.refused_starts != before else None
+                refusal_detail = self.judge.refusal_detail(now) if refused else None
                 if refused:
-                    log.warning("시작 거절: %s (diag=%s)",
-                                refused, self.last_diag["diag_cause"] if self.last_diag else "none")
+                    log.warning("시작 거절: %s (source=%s, diag=%s)",
+                                refused,
+                                refusal_detail.get("source") if refusal_detail else "none",
+                                self.last_diag["diag_cause"] if self.last_diag else "none")
                 self._trace({
                     "event": "enable_rx",
                     "seq": seq,
@@ -299,6 +344,7 @@ class Session:
                     "on": on,
                     "sync": sync,
                     "refused": refused,
+                    "refusal_detail": refusal_detail,
                 })
             else:
                 self.bad += 1
@@ -357,7 +403,10 @@ class Session:
                 await self.send({"type": "frame_req", "on": True})
                 self._frame_req_sent_mono = tick_mono
             nxt += period
-            await asyncio.sleep(max(0.0, nxt - time.monotonic()))
+            after = time.monotonic()
+            if nxt < after - period:
+                nxt = after
+            await asyncio.sleep(max(0.0, nxt - after))
 
 
 async def handshake(ws, timeout: float = 2.0, version: str = VERSION) -> str:
@@ -415,7 +464,8 @@ async def run_once(url: str, judge: Judge, trace: TraceLogger | None = None,
                              "seq_gaps": s.seq_gaps, "bad": s.bad,
                              "dropped_stale": s.judge.dropped_stale,
                              "frame_rx_count": s.frame_rx_count,
-                             "wall_t": time.time(), "mono_t": time.monotonic()})
+                             "wall_t": time.time(), "mono_t": time.monotonic()},
+                            priority=True)
         return "closed"
 
 
@@ -485,10 +535,20 @@ def main() -> None:
                  "allow_outer_auto_resume=%s allow_test_turn=%s person_detector=%s",
                  a.protocol_version, cfg.outer_min_valid_ratio,
                  cfg.allow_outer_auto_resume, cfg.allow_test_turn, detector is not None)
+    async def _run_with_signals() -> None:
+        task = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        if hasattr(signal, "SIGTERM") and task is not None:
+            try:
+                loop.add_signal_handler(signal.SIGTERM, task.cancel)
+            except (NotImplementedError, RuntimeError):
+                pass
+        await run(a.url, cfg, once=a.once, log_jsonl=a.log_jsonl, log_scan=a.log_scan,
+                  version=a.protocol_version, detector=detector, async_log=True)
+
     try:
-        asyncio.run(run(a.url, cfg, once=a.once, log_jsonl=a.log_jsonl, log_scan=a.log_scan,
-                        version=a.protocol_version, detector=detector, async_log=True))
-    except KeyboardInterrupt:
+        asyncio.run(_run_with_signals())
+    except (KeyboardInterrupt, asyncio.CancelledError):
         pass
 
 

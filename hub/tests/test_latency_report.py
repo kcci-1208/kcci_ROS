@@ -87,6 +87,85 @@ class TraceLoggerAndLatencyReportTest(unittest.TestCase):
             self.assertEqual(cs["matched"], 1)
             self.assertAlmostEqual(cs["circle_rtt_ms"]["p50"], 80.0, places=1)
 
+    def test_trace_logger_handles_io_error_and_full_queue(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "err.jsonl")
+            tl = TraceLogger(p, async_flush=False)
+
+            class FailingFP:
+                def write(self, _):
+                    raise OSError("disk full")
+
+                def flush(self):
+                    raise OSError("disk full")
+
+                def close(self):
+                    pass
+
+            tl._fp.close()
+            tl._fp = FailingFP()
+            # OSError가 발생해도 예외를 밖으로 던지지 않고 기록만 중단한다
+            tl.write({"event": "x"})
+            self.assertTrue(tl._dead)
+            tl.write({"event": "y"})
+            tl.close()
+
+            # 비동기 모드 큐 상한 초과 시 블로킹하지 않고 priority disconnected는 close()에서 유실되지 않음
+            p2 = os.path.join(td, "bounded.jsonl")
+            tl2 = TraceLogger(p2, async_flush=True, flush_interval_s=0.2, use_fsync=False, max_queue=1)
+            for i in range(20):
+                tl2.write({"event": "flood", "i": i})
+            tl2.write({"event": "lifecycle", "state": "disconnected", "seq_gaps": 0}, priority=True)
+            tl2.close()
+            with open(p2, encoding="utf-8") as f:
+                recs = [json.loads(x) for x in f if x.strip()]
+            self.assertTrue(any(r.get("event") == "lifecycle" and r.get("state") == "disconnected" for r in recs))
+
+    def test_seq_gaps_uses_official_disconnected_and_splits_sessions(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1) 정상 종료 세션: enable_rx가 중간 seq를 써도 disconnected 공식 seq_gaps=0을 사용
+            p_clean = os.path.join(td, "clean.jsonl")
+            with open(p_clean, "w", encoding="utf-8") as f:
+                for rec in [
+                    {"event": "lifecycle", "state": "connected", "mono_t": 1.0},
+                    {"event": "sensor_rx", "seq": 1, "age_s": 0.01, "accepted": True, "rx_mono_t": 1.1, "robot_ok": True, "scan_diag": {}},
+                    {"event": "enable_rx", "seq": 2, "on": True},
+                    {"event": "sensor_rx", "seq": 3, "age_s": 0.01, "accepted": True, "rx_mono_t": 1.2, "robot_ok": True, "scan_diag": {}},
+                    {"event": "lifecycle", "state": "disconnected", "seq_gaps": 0, "mono_t": 1.3},
+                ]:
+                    f.write(json.dumps(rec) + "\n")
+            res_clean = analyze_judge_jsonl(p_clean)
+            self.assertEqual(res_clean["seq_gaps"], 0)
+            self.assertFalse(res_clean["seq_gaps_incomplete"])
+
+            # 2) 다중 세션 + 마지막 세션 미종료: 세션 간 공백은 gap에서 제외, 미종료 세션은 fallback 집계
+            p_multi = os.path.join(td, "multi.jsonl")
+            with open(p_multi, "w", encoding="utf-8") as f:
+                for rec in [
+                    {"event": "lifecycle", "state": "connected", "mono_t": 1.0},
+                    {"event": "sensor_rx", "seq": 1, "age_s": 0.01, "accepted": True, "rx_mono_t": 1.0, "robot_ok": True, "scan_diag": {}},
+                    {"event": "sensor_rx", "seq": 2, "age_s": 0.01, "accepted": True, "rx_mono_t": 1.1, "robot_ok": True, "scan_diag": {}},
+                    {"event": "tick_tx", "tx_mono_t": 1.0, "cmd_sent_mono_t": 1.001, "state": "IDLE", "reason": "disabled"},
+                    {"event": "tick_tx", "tx_mono_t": 1.1, "cmd_sent_mono_t": 1.101, "state": "FORWARD", "reason": "none"},
+                    {"event": "lifecycle", "state": "disconnected", "seq_gaps": 0, "mono_t": 1.2},
+                    # 100초 뒤 재접속 (미종료 세션, seq 3 누락; 첫 tick이 STOP이어도 세션 간 가짜 전이로 잡지 않음)
+                    {"event": "lifecycle", "state": "connected", "mono_t": 101.0},
+                    {"event": "sensor_rx", "seq": 1, "age_s": 0.01, "accepted": True, "rx_mono_t": 101.0, "robot_ok": True, "scan_diag": {}},
+                    {"event": "enable_rx", "seq": 2, "on": True},
+                    {"event": "sensor_rx", "seq": 4, "age_s": 0.01, "accepted": True, "rx_mono_t": 101.1, "robot_ok": True, "scan_diag": {}},
+                    {"event": "tick_tx", "tx_mono_t": 101.0, "cmd_sent_mono_t": 101.001, "state": "STOP", "reason": "link_lost"},
+                    {"event": "tick_tx", "tx_mono_t": 101.1, "cmd_sent_mono_t": 101.101, "state": "STOP", "reason": "link_lost"},
+                ]:
+                    f.write(json.dumps(rec) + "\n")
+            res_multi = analyze_judge_jsonl(p_multi)
+            self.assertEqual(res_multi["seq_gaps"], 1)
+            self.assertTrue(res_multi["seq_gaps_incomplete"])
+            self.assertEqual(res_multi["sensor_gap_gt_500ms"], 0)
+            self.assertAlmostEqual(res_multi["sensor_gap_max_ms"], 100.0, places=1)
+            self.assertAlmostEqual(res_multi["cmd_period_ms"]["max"], 100.0, places=1)
+            self.assertEqual(len(res_multi["stop_transitions"]), 0)
+            self.assertIn("미종료 추정", format_report(res_multi))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -268,6 +268,52 @@ class StopImprovementTest(unittest.TestCase):
         self.assertEqual(detail_cc["source"], "clear_not_confirmed")
         self.assertFalse(any(detail_cc["near_hold_rcl"]))
 
+    def test_invalid_scan_with_estop_or_robot_lost_stops_and_clears_start_wait(self):
+        # 1) 가동 중 빈 scan + estop -> 즉시 정지·재시작 잠금, _sensor_rx는 연장하지 않음
+        s = Sim(JudgeConfig())
+        s.enable()
+        self.assertEqual(s.run(make_scan()).state, "FORWARD")
+        prev_rx = s.j._sensor_rx
+        s.now += 0.1
+        ok = s.j.on_sensor({"t": s.now, "scan": None, "robot_ok": True, "safety": "estop"}, s.now)
+        self.assertFalse(ok)
+        self.assertEqual(s.j.last_sensor_drop_reason, "invalid_scan")
+        self.assertEqual(s.j._sensor_rx, prev_rx)
+        self.assertFalse(s.j.enabled)
+        self.assertTrue(s.j._restart_required)
+        out = s.j.tick(s.now)
+        self.assertEqual((out.state, out.reason, out.v, out.w), ("IDLE", "disabled", 0.0, 0.0))
+        # 이미 멈춘 뒤 빈 scan + estop이 한 번 더 와도 재시작 잠금은 유지되어야 함
+        s.now += 0.1
+        self.assertFalse(s.j.on_sensor({"t": s.now, "scan": None, "robot_ok": True, "safety": "estop"}, s.now))
+        self.assertTrue(s.j._restart_required)
+
+        # 2) 가동 중 빈 scan + robot_ok=False -> 즉시 IDLE/robot_lost + 재시작 잠금
+        s_rl = Sim(JudgeConfig())
+        s_rl.enable()
+        self.assertEqual(s_rl.run(make_scan()).state, "FORWARD")
+        s_rl.now += 0.1
+        self.assertFalse(s_rl.j.on_sensor({"t": s_rl.now, "scan": {}, "robot_ok": False, "safety": "ok"}, s_rl.now))
+        out_rl = s_rl.j.tick(s_rl.now)
+        self.assertEqual((out_rl.state, out_rl.reason, out_rl.v), ("IDLE", "robot_lost", 0.0))
+        self.assertTrue(s_rl.j._restart_required)
+
+        # 3) 첫 센서 대기(_start_wait_until) 중 빈 scan + estop -> 대기 기한 초기화되어
+        #    0.5초 경과 후 정상 센서가 와도 link_lost로 사유가 덮이지 않고 자동 출발도 안 됨
+        s2 = Sim(JudgeConfig())
+        s2.enable(True)
+        self.assertIsNotNone(s2.j._start_wait_until)
+        s2.now += 0.1
+        self.assertFalse(s2.j.on_sensor({"t": s2.now, "scan": None, "robot_ok": True, "safety": "estop"}, s2.now))
+        self.assertIsNone(s2.j._start_wait_until)
+        self.assertEqual((s2.j.state, s2.j.reason), ("IDLE", "disabled"))
+        self.assertTrue(s2.j._restart_required)
+        s2.now += 0.6
+        self.assertTrue(s2.j.on_sensor({"t": s2.now, "scan": make_scan(), "robot_ok": True, "safety": "ok"}, s2.now))
+        out2 = s2.j.tick(s2.now)
+        self.assertEqual((out2.state, out2.reason, out2.v), ("IDLE", "disabled", 0.0))
+        self.assertFalse(s2.j.enabled)
+
 
 class VisionAndWorkerTest(unittest.TestCase):
     def test_corrupted_binary_frame_preserves_inflight_and_retry_timer(self):

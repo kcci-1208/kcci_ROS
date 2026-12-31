@@ -198,6 +198,11 @@ class Judge:
             return False
         if not _valid_scan(scan):
             self.last_sensor_drop_reason = "invalid_scan"
+            # 스캔을 못 써도 새 메시지의 정지 신호는 반영한다. 멈추는 방향만 받고 sensor 신선도는 늘리지 않는다.
+            estop = msg.get("safety") == "estop"
+            if estop or not robot_ok:
+                self._message_t = t
+                self._stop_for_robot(robot_ok, estop, now)
             return False
         self.last_sensor_drop_reason = None
 
@@ -219,17 +224,15 @@ class Judge:
                 self._obstacle_since_mono = now
         else:
             self._obstacle_since_mono = None
+        estop = msg.get("safety") == "estop"
         self._robot_ok = robot_ok
-        self._estop = msg.get("safety") == "estop"
+        self._estop = estop
         self._sensor_rx = now
         self._message_t = t
-        if robot_ok and not self._estop:
-            self._start_wait_until = None
-        if not robot_ok or self._estop:
-            was_running = self.enabled
-            self.enabled = False
-            self._hold(IDLE, "disabled" if self._estop else "robot_lost", now, latch=was_running)
+        if not robot_ok or estop:
+            self._stop_for_robot(robot_ok, estop, now)
         else:
+            self._start_wait_until = None
             # 두 tick 사이에 잠깐 들어온 정지 거리 안 장애물도 건너뛰지 않도록 즉시 반영한다.
             if self.enabled and front.min_m is not None and front.min_m < self.cfg.stop_dist:
                 if self._outer_pause or not self.cfg.allow_test_turn:
@@ -248,6 +251,15 @@ class Judge:
             else:
                 self._reset_clear()
         return True
+
+    def _stop_for_robot(self, robot_ok: bool, estop: bool, now: float) -> None:
+        """비상정지·로봇 끊김으로 자동 모드를 끈다. 가동 중이었으면 재시작 잠금을 건다."""
+        self._robot_ok = robot_ok
+        self._estop = estop
+        self._start_wait_until = None
+        was_running = self.enabled
+        self.enabled = False
+        self._hold(IDLE, "disabled" if estop else "robot_lost", now, latch=was_running)
 
     def _update_near_hold(self, front: SectorReading) -> None:
         """정면 우·중·좌 하위 구역별 근접 뒤 미관측(None) 사각 차단을 갱신한다."""

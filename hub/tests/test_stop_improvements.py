@@ -268,8 +268,151 @@ class StopImprovementTest(unittest.TestCase):
         self.assertEqual(detail_cc["source"], "clear_not_confirmed")
         self.assertFalse(any(detail_cc["near_hold_rcl"]))
 
+    def test_scan_seq_deduplicates_clear_confirm_and_enforces_freshness(self):
+        # 1) 같은 scan_seq 중복 재전송은 _clear_frames와 _sensor_rx를 연장하지 않음
+        s = Sim(JudgeConfig())
+        s.enable()
+        self.assertEqual(s.run(make_scan()).state, "FORWARD")
+        s.run(make_scan(front=0.35))
+        s.enable(False)
+        # 같은 scan_seq=10을 0.15초 간격으로 보내면(최초 1회 + 중복) 고유 스캔은 1장만 인정
+        t0 = s.now
+        for k in range(3):
+            s.now = t0 + 0.15 * (k + 1)
+            ok = s.j.on_sensor(
+                {"t": s.now, "scan": make_scan(), "robot_ok": True, "safety": "ok", "scan_seq": 10},
+                s.now,
+            )
+            self.assertTrue(ok)
+        # 3회 수신·0.30초 경과해도 중복 스캔이라 clear_confirm 미충족 -> front_not_clear 거절
+        self.assertFalse(s.j._clear_confirmed())
+        s.enable(True)
+        self.assertEqual(s.j.last_refusal, "front_not_clear")
+        # 0.60초까지 새 scan_seq가 없으면 _sensor_fresh도 만료(라이다 정지 감지) -> sensor_not_fresh
+        for k in range(3, 5):
+            s.now = t0 + 0.15 * (k + 1)
+            s.j.on_sensor(
+                {"t": s.now, "scan": make_scan(), "robot_ok": True, "safety": "ok", "scan_seq": 10},
+                s.now,
+            )
+        self.assertFalse(s.j._sensor_fresh(s.now))
+        s.enable(True)
+        self.assertEqual(s.j.last_refusal, "sensor_not_fresh")
+
+        # 2) 잘못된 scan_seq(bool, 음수)는 거부되고 _last_scan_seq를 오염시키지 않음
+        s.now += 0.1
+        self.assertFalse(s.j.on_sensor(
+            {"t": s.now, "scan": make_scan(), "robot_ok": True, "safety": "ok", "scan_seq": True},
+            s.now,
+        ))
+        self.assertEqual(s.j.last_sensor_drop_reason, "invalid_scan_seq")
+        self.assertEqual(s.j._last_scan_seq, 10)
+
+        # 3) scan_seq 역행(10 -> 1) 시 _clear_frames 초기화 후 고유 3장(1, 2, 3)으로 정상 통과
+        for seq in (1, 2, 3):
+            s.now += 0.18
+            self.assertTrue(s.j.on_sensor(
+                {"t": s.now, "scan": make_scan(), "robot_ok": True, "safety": "ok", "scan_seq": seq},
+                s.now,
+            ))
+        self.assertTrue(s.j._clear_confirmed())
+        s.enable(True)
+        self.assertTrue(s.j.enabled)
+
+    def test_scan_t_rejects_stale_and_enforces_scan_age_on_tick(self):
+        s = Sim(JudgeConfig())
+        s.enable()
+        self.assertEqual(s.run(make_scan()).state, "FORWARD")
+        # bool scan_t 거부
+        s.now += 0.1
+        self.assertFalse(s.j.on_sensor(
+            {"t": s.now, "scan": make_scan(), "robot_ok": True, "safety": "ok", "scan_t": False, "scan_seq": 1},
+            s.now,
+        ))
+        self.assertEqual(s.j.last_sensor_drop_reason, "invalid_scan_t")
+        self.assertIsNone(s.j._last_scan_seq)
+
+        # scan_t가 sensor_max_age(0.30s) 초과면 scan_too_old로 거부
+        s.now += 0.1
+        self.assertFalse(s.j.on_sensor(
+            {"t": s.now, "scan": make_scan(), "robot_ok": True, "safety": "ok",
+             "scan_t": s.now - 0.35, "scan_seq": 2},
+            s.now,
+        ))
+        self.assertEqual(s.j.last_sensor_drop_reason, "scan_too_old")
+        self.assertIsNone(s.j._last_scan_seq)
+
+        # scan_t가 0.25s 이전(수용)이면, 0.30s 뒤(총 0.55s >= 0.50s) tick에서 link_lost 정지
+        s.now += 0.05
+        self.assertTrue(s.j.on_sensor(
+            {"t": s.now, "scan": make_scan(), "robot_ok": True, "safety": "ok",
+             "scan_t": s.now - 0.25, "scan_seq": 3},
+            s.now,
+        ))
+        s.now += 0.30
+        out = s.j.tick(s.now)
+        self.assertEqual((out.state, out.reason), ("STOP", "link_lost"))
+
+        # Codex 검토 회귀: scan_t가 오래됐더라도 estop 메시지는 즉시 정지해야 함
+        s2 = Sim(JudgeConfig())
+        s2.enable()
+        self.assertEqual(s2.run(make_scan()).state, "FORWARD")
+        s2.now += 0.05
+        self.assertFalse(s2.j.on_sensor(
+            {"t": s2.now, "scan": make_scan(), "robot_ok": True, "safety": "estop",
+             "scan_t": s2.now - 0.35, "scan_seq": 4},
+            s2.now,
+        ))
+        out2 = s2.j.tick(s2.now)
+        self.assertEqual((out2.state, out2.reason, out2.v), ("IDLE", "disabled", 0.0))
+        self.assertTrue(s2.j._restart_required)
+
 
 class VisionAndWorkerTest(unittest.TestCase):
+    def test_event_driven_tick_wakes_immediately_on_sensor_and_ignores_rejected(self):
+        import json as _json
+
+        class RecordingWS:
+            def __init__(self):
+                self.cmds = []
+
+            async def send(self, payload):
+                msg = _json.loads(payload)
+                if msg.get("type") == "cmd":
+                    self.cmds.append((time.monotonic(), msg))
+
+        async def scenario():
+            j = Judge(JudgeConfig())
+            ws = RecordingWS()
+            sess = Session(ws, j)
+            task = asyncio.create_task(sess.tick_loop(0.5))
+            await asyncio.sleep(0.05)
+            initial_count = len(ws.cmds)
+            self.assertGreaterEqual(initial_count, 1)
+
+            # 거부된 오래된 sensor는 tick_loop를 깨우지 않아야 함
+            t_bad = time.monotonic()
+            sess.on_message(_json.dumps({
+                "type": "sensor", "seq": 1, "t": time.time() - 5.0,
+                "scan": make_scan(), "robot_ok": True, "safety": "ok",
+            }))
+            await asyncio.sleep(0.06)
+            self.assertEqual(len(ws.cmds), initial_count)
+
+            # 유효한 sensor 도착 시 0.5초를 기다리지 않고 즉시 cmd 송신
+            t_good = time.monotonic()
+            sess.on_message(_json.dumps({
+                "type": "sensor", "seq": 2, "t": time.time(),
+                "scan": make_scan(), "robot_ok": True, "safety": "ok",
+            }))
+            await asyncio.sleep(0.08)
+            self.assertGreater(len(ws.cmds), initial_count)
+            self.assertLess(ws.cmds[-1][0] - t_good, 0.08)
+
+            sess.close()
+            await asyncio.wait_for(task, timeout=1.0)
+
+        asyncio.run(scenario())
     def test_corrupted_binary_frame_preserves_inflight_and_retry_timer(self):
         class FakeWS:
             async def send(self, payload):

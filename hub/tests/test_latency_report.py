@@ -166,6 +166,51 @@ class TraceLoggerAndLatencyReportTest(unittest.TestCase):
             self.assertEqual(len(res_multi["stop_transitions"]), 0)
             self.assertIn("미종료 추정", format_report(res_multi))
 
+    def test_rx_vs_accepted_gaps_reused_ticks_and_ping_missing_seq(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 수용 공백과 전체 수신 공백 분리, 재사용 틱 제외 확인
+            j_path = os.path.join(td, "j2.jsonl")
+            with open(j_path, "w", encoding="utf-8") as f:
+                for rec in [
+                    {"event": "lifecycle", "state": "connected", "mono_t": 1.0},
+                    {"event": "sensor_rx", "seq": 1, "age_s": 0.01, "accepted": True, "rx_mono_t": 1.0, "robot_ok": True, "scan_diag": {}},
+                    {"event": "tick_tx", "tx_mono_t": 1.02, "cmd_sent_mono_t": 1.021, "last_sensor_rx_mono_t": 1.0, "state": "IDLE", "reason": "disabled"},
+                    # 같은 센서(rx_mono_t=1.0)를 재사용한 두 번째 틱 -> wait_to_tick_ms에서 제외
+                    {"event": "tick_tx", "tx_mono_t": 1.12, "cmd_sent_mono_t": 1.121, "last_sensor_rx_mono_t": 1.0, "state": "IDLE", "reason": "disabled"},
+                    {"event": "sensor_rx", "seq": 2, "age_s": 0.40, "accepted": False, "drop_reason": "too_old", "rx_mono_t": 1.3, "robot_ok": True},
+                    {"event": "sensor_rx", "seq": 3, "age_s": 0.01, "accepted": True, "rx_mono_t": 1.6, "robot_ok": True, "scan_diag": {}},
+                    {"event": "lifecycle", "state": "disconnected", "seq_gaps": 0, "mono_t": 1.7},
+                ]:
+                    f.write(json.dumps(rec) + "\n")
+            res = analyze_judge_jsonl(j_path)
+            self.assertEqual(res["sensor_gap_gt_500ms"], 1)   # 수용 간격: 1.6 - 1.0 = 0.6s > 0.5s
+            self.assertEqual(res["rx_gap_gt_500ms"], 0)       # 전체 수신 간격: 0.3s, 0.3s
+            self.assertEqual(res["wait_to_tick_ms"]["n"], 1)
+            self.assertEqual(res["reused_ticks"], 1)
+            self.assertAlmostEqual(res["wait_to_tick_ms"]["p50"], 20.0, places=1)
+            rep = format_report(res)
+            self.assertIn("재사용 틱 1건 제외", rep)
+            self.assertIn("too_old 1건", rep)
+
+            # 기본 ping(손실 줄 없음)은 counted_loss_pct=None(모름), 빠진 번호(icmp_seq=2)는 missing_seq=1
+            p_path = os.path.join(td, "p2.log")
+            with open(p_path, "w", encoding="utf-8") as f:
+                f.write("64 bytes from x: icmp_seq=1 ttl=64 time=1.0 ms\n")
+                f.write("64 bytes from x: icmp_seq=3 ttl=64 time=2.0 ms\n")
+            pres = analyze_ping_log(p_path)
+            self.assertIsNone(pres["counted_loss_pct"])
+            self.assertEqual(pres["missing_seq"], 1)
+
+            # Codex/Claude 검토 회귀: 16비트 icmp_seq(65535 -> 0) 순환 시 누락 0건으로 정확 집계
+            p_wrap = os.path.join(td, "p_wrap.log")
+            with open(p_wrap, "w", encoding="utf-8") as f:
+                f.write("64 bytes from x: icmp_seq=65534 ttl=64 time=1.0 ms\n")
+                f.write("64 bytes from x: icmp_seq=65535 ttl=64 time=1.1 ms\n")
+                f.write("64 bytes from x: icmp_seq=0 ttl=64 time=1.2 ms\n")
+                f.write("64 bytes from x: icmp_seq=1 ttl=64 time=1.3 ms\n")
+            pres_w = analyze_ping_log(p_wrap)
+            self.assertEqual(pres_w["missing_seq"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

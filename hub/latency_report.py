@@ -17,6 +17,7 @@ from typing import Any
 
 PING_TIME_RE = re.compile(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", re.IGNORECASE)
 PING_LOSS_RE = re.compile(r"(\d+(?:\.\d+)?)%\s*packet\s*loss", re.IGNORECASE)
+PING_SEQ_RE = re.compile(r"icmp_seq[= ](\d+)", re.IGNORECASE)
 PING_TXRX_RE = re.compile(r"(\d+)\s+packets\s+transmitted,\s+(\d+)\s+(?:packets\s+)?received", re.IGNORECASE)
 
 
@@ -51,8 +52,12 @@ def analyze_judge_jsonl(path: str) -> dict[str, Any]:
     state_reasons = Counter()
     ages_s: list[float] = []
     acc_gaps: list[float] = []
+    rx_gaps: list[float] = []          # 수용 여부와 무관한 수신 간격 (통신 공백)
     tick_gaps: list[float] = []
     prev_acc_mono: float | None = None
+    prev_rx_mono: float | None = None
+    used_sensor_mono: float | None = None   # 틱에 이미 쓰인 센서 (같은 센서의 재사용 틱 구분)
+    reused_ticks = 0
     prev_tick_mono: float | None = None
     wait_to_tick_s: list[float] = []
     judge_send_s: list[float] = []
@@ -96,6 +101,8 @@ def analyze_judge_jsonl(path: str) -> dict[str, Any]:
                     open_seq_gaps = 0
                     prev_seq = None
                     prev_acc_mono = None
+                    prev_rx_mono = None
+                    used_sensor_mono = None
                     prev_tick_mono = None
                     prev_state = None
                 elif lstate == "disconnected":
@@ -111,6 +118,8 @@ def analyze_judge_jsonl(path: str) -> dict[str, Any]:
                     open_seq_gaps = 0
                     prev_seq = None
                     prev_acc_mono = None
+                    prev_rx_mono = None
+                    used_sensor_mono = None
                     prev_tick_mono = None
                     prev_state = None
             elif ev == "enable_rx":
@@ -134,11 +143,15 @@ def analyze_judge_jsonl(path: str) -> dict[str, Any]:
                 age = r.get("age_s")
                 if isinstance(age, (int, float)) and math.isfinite(age):
                     ages_s.append(float(age))
+                rm = r.get("rx_mono_t")
+                rm_f = float(rm) if isinstance(rm, (int, float)) and math.isfinite(rm) else None
+                if rm_f is not None:
+                    if prev_rx_mono is not None and rm_f >= prev_rx_mono:
+                        rx_gaps.append(rm_f - prev_rx_mono)
+                    prev_rx_mono = rm_f
                 if r.get("accepted"):
                     accepted += 1
-                    rm = r.get("rx_mono_t")
-                    if isinstance(rm, (int, float)) and math.isfinite(rm):
-                        rm_f = float(rm)
+                    if rm_f is not None:
                         if prev_acc_mono is not None and rm_f >= prev_acc_mono:
                             acc_gaps.append(rm_f - prev_acc_mono)
                         prev_acc_mono = rm_f
@@ -161,7 +174,12 @@ def analyze_judge_jsonl(path: str) -> dict[str, Any]:
                     prev_tick_mono = tm_f
                     lrx = r.get("last_sensor_rx_mono_t")
                     if isinstance(lrx, (int, float)) and math.isfinite(lrx) and tm_f >= lrx:
-                        wait_to_tick_s.append(float(tm_f - lrx))
+                        # 센서가 온 뒤 첫 틱까지만 대기로 센다. 새 센서가 없어 다시 쓴 틱은 대기가 아니다.
+                        if lrx != used_sensor_mono:
+                            wait_to_tick_s.append(float(tm_f - lrx))
+                            used_sensor_mono = lrx
+                        else:
+                            reused_ticks += 1
                     cs = r.get("cmd_sent_mono_t")
                     if isinstance(cs, (int, float)) and math.isfinite(cs) and cs >= tm_f:
                         judge_send_s.append(float(cs - tm_f))
@@ -192,10 +210,14 @@ def analyze_judge_jsonl(path: str) -> dict[str, Any]:
         "seq_gaps_incomplete": seq_gaps_incomplete,
         "reconnects": reconnects,
         "age_ms": stats_ms(ages_s),
-        "sensor_gap_gt_500ms": sum(g > 0.5 for g in acc_gaps),
+        # 간격을 잴 수용 센서가 2건 미만이면 0회가 아니라 None(측정 불가)
+        "sensor_gap_gt_500ms": sum(g > 0.5 for g in acc_gaps) if acc_gaps else None,
         "sensor_gap_max_ms": round(max(acc_gaps) * 1000.0, 2) if acc_gaps else None,
+        "rx_gap_gt_500ms": sum(g > 0.5 for g in rx_gaps) if rx_gaps else None,
+        "rx_gap_max_ms": round(max(rx_gaps) * 1000.0, 2) if rx_gaps else None,
         "cmd_period_ms": stats_ms(tick_gaps),
         "wait_to_tick_ms": stats_ms(wait_to_tick_s),
+        "reused_ticks": reused_ticks,
         "judge_send_ms": stats_ms(judge_send_s),
         "state_reasons": {f"{k[0]}/{k[1]}": v for k, v in state_reasons.most_common()},
         "stop_transitions": stop_transitions,
@@ -207,27 +229,60 @@ def analyze_judge_jsonl(path: str) -> dict[str, Any]:
 def analyze_ping_log(path: str) -> dict[str, Any]:
     """Linux ping 로그에서 RTT 분포와 손실률을 파싱한다(DUP! 제외)."""
     rtts_ms: list[float] = []
-    timeouts = 0
+    unnumbered_timeouts = 0
+    answered: set[int] = set()
+    unanswered: set[int] = set()
+    seg_missing = 0
+    has_any_seq = False
+    wrap_base = 0
+    last_raw_seq: int | None = None
     dups = 0
     summary_loss_pct: float | None = None
     tx_cnt: int | None = None
     rx_cnt: int | None = None
+
+    def _flush_seq_segment() -> None:
+        nonlocal seg_missing, answered, unanswered, wrap_base, last_raw_seq
+        seen = answered | unanswered
+        if seen:
+            seg_missing += max(seen) - min(seen) + 1 - len(seen)
+        answered = set()
+        unanswered = set()
+        wrap_base = 0
+        last_raw_seq = None
+
+    def _unwrap_seq(raw_seq: int) -> int:
+        nonlocal wrap_base, last_raw_seq, has_any_seq
+        has_any_seq = True
+        if last_raw_seq is not None and raw_seq < last_raw_seq and (last_raw_seq - raw_seq) > 32768:
+            # 16비트 icmp_seq(65535 -> 0) 순환 처리
+            wrap_base += 65536
+        last_raw_seq = raw_seq
+        return wrap_base + raw_seq
 
     with open(path, encoding="utf-8", errors="replace") as f:
         for raw in f:
             line = raw.strip()
             if not line:
                 continue
+            if line.startswith("PING ") and (answered or unanswered):
+                _flush_seq_segment()
             if "DUP!" in line:
                 dups += 1
                 continue
             m = PING_TIME_RE.search(line)
+            m_seq = PING_SEQ_RE.search(line)
             if m:
+                if m_seq:
+                    answered.add(_unwrap_seq(int(m_seq.group(1))))
                 rtts_ms.append(float(m.group(1)))
                 continue
             lower = line.lower()
-            if "timeout" in lower or "unreachable" in lower or "no answer" in lower:
-                timeouts += 1
+            if any(w in lower for w in ("timeout", "timed out", "unreachable", "no answer")):
+                if m_seq:
+                    unanswered.add(_unwrap_seq(int(m_seq.group(1))))
+                else:
+                    unnumbered_timeouts += 1
             m_tx = PING_TXRX_RE.search(line)
             if m_tx:
                 tx_cnt, rx_cnt = int(m_tx.group(1)), int(m_tx.group(2))
@@ -235,12 +290,22 @@ def analyze_ping_log(path: str) -> dict[str, Any]:
             if m_loss:
                 summary_loss_pct = float(m_loss.group(1))
 
+    # `ping -O`는 늦게 온 응답도 "no answer yet"을 먼저 찍으므로, 끝내 답이 없는 번호만 손실로 센다.
+    timeouts = unnumbered_timeouts + len(unanswered - answered)
     counted_total = len(rtts_ms) + timeouts
-    counted_loss_pct = round(100.0 * timeouts / counted_total, 2) if counted_total else None
+    # 기본 ping은 손실 줄을 찍지 않는다. 손실 줄이 없으면 0%가 아니라 None(모름)이다.
+    has_loss_lines = bool(unanswered) or unnumbered_timeouts > 0
+    counted_loss_pct = round(100.0 * timeouts / counted_total, 2) if has_loss_lines else None
+    seen = answered | unanswered
+    if seen:
+        seg_missing += max(seen) - min(seen) + 1 - len(seen)
+    # 처음과 마지막 번호 사이에서 빠진 수(16비트 순환 반영). 로그 앞뒤의 손실은 알 수 없다.
+    missing_seq = seg_missing if has_any_seq else None
     return {
         "rtt_ms": stats_ms(rtts_ms, scale=1.0),
         "dups_ignored": dups,
         "timeouts_counted": timeouts,
+        "missing_seq": missing_seq,
         "counted_loss_pct": counted_loss_pct,
         "summary_loss_pct": summary_loss_pct,
         "summary_tx": tx_cnt,
@@ -342,6 +407,14 @@ def analyze_robot_circle(
     }
 
 
+def _gap_text(count: int | None, max_ms: float | None) -> str:
+    return "측정 불가 (sensor 2건 미만)" if count is None else f"{count}회 (최대 {max_ms} ms)"
+
+
+def _pct_text(pct: float | None) -> str:
+    return "모름" if pct is None else f"{pct}%"
+
+
 def format_report(
     judge: dict[str, Any],
     ping: dict[str, Any] | None = None,
@@ -366,8 +439,14 @@ def format_report(
         f"- sensor 지연(age_s): N={a['n']} | P50 {a['p50']} ms | P95 {a['p95']} ms | "
         f"P99 {a['p99']} ms{p99_note} | Max {a['max']} ms"
     )
+    if judge["drop_reasons"]:
+        lines.append("- 버린 sensor 사유: " + ", ".join(
+            f"{k} {v}건" for k, v in sorted(judge["drop_reasons"].items(), key=lambda kv: -kv[1])))
     lines.append(
-        f"- 수신 공백(>0.5s): {judge['sensor_gap_gt_500ms']}회 (최대 {judge['sensor_gap_max_ms']} ms)"
+        f"- 수용 sensor 공백(>0.5s): {_gap_text(judge['sensor_gap_gt_500ms'], judge['sensor_gap_max_ms'])}"
+    )
+    lines.append(
+        f"- 전체 수신 공백(>0.5s, 버린 것 포함): {_gap_text(judge['rx_gap_gt_500ms'], judge['rx_gap_max_ms'])}"
     )
     cp = judge["cmd_period_ms"]
     lines.append(
@@ -376,7 +455,7 @@ def format_report(
     wt = judge["wait_to_tick_ms"]
     js = judge["judge_send_ms"]
     lines.append(
-        f"- 파이2 내부: 틱 대기 P50 {wt['p50']} ms (P95 {wt['p95']} ms) | 판단+송신 P50 {js['p50']} ms (P95 {js['p95']} ms)"
+        f"- 파이2 내부: 센서→첫 틱 대기 P50 {wt['p50']} ms (P95 {wt['p95']} ms, N={wt['n']}, 재사용 틱 {judge['reused_ticks']}건 제외) | 판단+송신 P50 {js['p50']} ms (P95 {js['p95']} ms)"
     )
     lines.append(
         f"- 판단 지표: FORWARD→STOP 전이 {len(judge['stop_transitions'])}회 | "
@@ -393,8 +472,9 @@ def format_report(
             f"(DUP 제외 {ping['dups_ignored']})"
         )
         lines.append(
-            f"- 손실률: 직접집계 {ping['counted_loss_pct']}% (타임아웃 {ping['timeouts_counted']}) | "
-            f"요약행 {ping['summary_loss_pct']}%"
+            f"- 손실률: 요약행 {_pct_text(ping['summary_loss_pct'])} | "
+            f"직접집계 {_pct_text(ping['counted_loss_pct'])} (무응답 {ping['timeouts_counted']}) | "
+            f"중간에 빠진 번호 {'모름' if ping['missing_seq'] is None else ping['missing_seq']}"
         )
 
     if circle is not None:
